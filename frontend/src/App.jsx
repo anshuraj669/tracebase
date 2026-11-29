@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, auth } from './api'
+import { api, auth, workspace } from './api'
 import DashboardPage from './pages/DashboardPage'
 import SearchPage from './pages/SearchPage'
 import ReposPage from './pages/ReposPage'
@@ -8,6 +8,7 @@ import LogsPage from './pages/LogsPage'
 import DataPage from './pages/DataPage'
 import ProjectsPage from './pages/ProjectsPage'
 import TeamPage from './pages/TeamPage'
+import WorkspacePage from './pages/WorkspacePage'
 import CodeViewer from './components/CodeViewer'
 import Icon, { Logo } from './components/Icon'
 
@@ -18,8 +19,8 @@ const NAV = [
   { id: 'logs', label: 'Log Detective', icon: 'logs', title: 'Log Detective' },
   { id: 'projects', label: 'Projects', icon: 'plug', title: 'Connect a project' },
   { id: 'secrets', label: 'Secrets scan', icon: 'shield', title: 'Secrets scan' },
-  { id: 'data', label: 'Data & privacy', icon: 'backup', title: 'Data & privacy', admin: true },
-  { id: 'team', label: 'Team', icon: 'users', title: 'Team', admin: true, team: true },
+  { id: 'data', label: 'Data & privacy', icon: 'backup', title: 'Data & privacy', admin: true, server: true },
+  { id: 'team', label: 'Team', icon: 'users', title: 'Team', team: true },
 ]
 const SOON = [
   { label: 'Backups', icon: 'backup' },
@@ -56,7 +57,15 @@ export default function App() {
   const [notice] = useState(hashQuery) // e.g. #repos?github=connected, read once
   useEffect(() => { if (location.hash.includes('?')) history.replaceState(null, '', location.hash.split('?')[0]) }, [])
   const [authCfg, setAuthCfg] = useState(null)
-  useEffect(() => { if (health?.team) api.me().then(setMe).catch(() => {}) }, [health?.team])
+  useEffect(() => {
+    if (!health?.team) return
+    api.me().then((m) => {
+      // the stored workspace is gone (removed, deleted): forget it, the server already answered for the default
+      const want = workspace.get()
+      if (want && (want === 'server' ? m.scope !== null : m.scope !== `@${want}`)) workspace.set('')
+      setMe(m)
+    }).catch(() => {})
+  }, [health?.team])
   useEffect(() => { api.authConfig().then(setAuthCfg).catch(() => {}) }, [])
 
   const refresh = () => {
@@ -82,8 +91,10 @@ export default function App() {
     <div className="shell">
       <aside className="side">
         <div className="side-brand"><Logo /> <span>Tracebase</span></div>
+        <WorkspaceSwitcher me={me} />
         <nav className="side-nav">
-          {NAV.filter((n) => (!n.admin || !me || me.role === 'admin') && (!n.team || health?.team)).map((n) => (
+          {NAV.filter((n) => (!n.admin || !me || me.role === 'admin') && (!n.server || !me?.scope) && (!n.team || health?.team)
+            && (n.id !== 'team' || me?.scope || me?.role === 'admin')).map((n) => (
             <a key={n.id} href={`#${n.id}`} className={page.id === n.id ? 'active' : ''}>
               <Icon name={n.icon} /> <span>{n.label}</span>
               {n.id === 'logs' && stats?.open_errors > 0 && <span className="nav-count">{stats.open_errors}</span>}
@@ -99,8 +110,8 @@ export default function App() {
         <div className="side-foot">
           {me ? (
             <>
-              <b>Team server</b>
-              <span>Signed in as <strong>{me.name}</strong> ({me.role}) · repos: {me.repos.join(', ')}</span>
+              <b>{me.workspace ? me.workspace.name : me.scope ? 'No workspace yet' : 'Team server'}</b>
+              <span>Signed in as <strong>{me.name}</strong> ({me.role}){!me.scope && <> · repos: {me.repos.join(', ')}</>}</span>
               <button className="link-btn" onClick={async () => { await api.signOut(); auth.clear(); location.reload() }}>Sign out</button>
             </>
           ) : (
@@ -125,6 +136,7 @@ export default function App() {
           </div>
         </header>
           <section className="page">
+            {page.id === 'dashboard' && me?.scope && stats && !stats.repos && !stats.log_events && <GetStarted me={me} />}
             {page.id === 'dashboard' && <DashboardPage stats={stats} onOpen={setOpen} onAsk={ask} />}
             {page.id === 'search' && <SearchPage onOpen={setOpen} llm={llmOk} pending={pending} />}
             {page.id === 'repos' && <ReposPage onOpen={setOpen} stats={stats} onReindex={refresh} me={me} notice={tabId === 'repos' ? notice : null} />}
@@ -132,7 +144,7 @@ export default function App() {
             {page.id === 'secrets' && <SecretsPage onOpen={setOpen} />}
             {page.id === 'data' && <DataPage />}
             {page.id === 'projects' && <ProjectsPage selected={sub} me={me} />}
-            {page.id === 'team' && <TeamPage me={me} googleOn={!!authCfg?.google_client_id} />}
+            {page.id === 'team' && (me?.scope ? <WorkspacePage me={me} /> : <TeamPage me={me} googleOn={!!authCfg?.google_client_id} />)}
           </section>
         </div>
         {open && <CodeViewer key={`${open.repo}/${open.path}`} loc={open} onClose={() => setOpen(null)} llm={llmOk} />}
@@ -182,10 +194,12 @@ function SignIn({ notice }) {
     <div className="signin">
       <div className="card signin-card">
         <div className="side-brand"><Logo /> <span>Tracebase</span></div>
-        <h2>Sign in to your team's Tracebase</h2>
+        <h2>{cfg?.open_signup ? 'Sign in or create your account' : "Sign in to your team's Tracebase"}</h2>
         {sso && (
           <>
-            <p className="muted">Use the {google && cfg?.github ? 'Google or GitHub account' : google ? 'Google account' : 'GitHub account'} with the email your admin invited.</p>
+            <p className="muted">{cfg?.open_signup
+              ? <>New here? Continue to get your own private workspace: connect your repositories and apps, and invite your team when you're ready. Invited by a team? Use the email they invited.</>
+              : <>Use the {google && cfg?.github ? 'Google or GitHub account' : google ? 'Google account' : 'GitHub account'} with the email your admin invited.</>}</p>
             {google && <GoogleButton clientId={google} onToken={done} onError={setErr} />}
             {cfg?.github && (
               <button type="button" className="gh-btn wide" onClick={github} disabled={ghBusy}>
@@ -239,4 +253,62 @@ function GoogleButton({ clientId, onToken, onError }) {
     document.head.appendChild(s)
   }, [clientId])
   return <div className="gbtn">{busy ? <p className="muted small">Signing in…</p> : <div ref={ref} />}</div>
+}
+
+// Personal workspace, organizations, and (for its admins and members) the server's own repos and logs
+function WorkspaceSwitcher({ me }) {
+  const [open, setOpen] = useState(false)
+  if (!me?.team_mode || (!me.workspaces?.length && !me.server)) return null
+  const ws = me.workspace
+  const label = ws ? ws.name : me.scope ? 'No workspace' : 'Server'
+  const kind = ws ? (ws.kind === 'org' ? 'Organization' : 'Personal') : 'Repos folder & log files'
+  const pick = (slug) => { workspace.set(slug); location.hash = 'dashboard'; location.reload() }
+  const create = async () => {
+    const name = prompt('Name of your organization (company or team):')
+    if (!name?.trim()) return
+    try { pick((await api.createWorkspace(name.trim())).slug) } catch (e) { alert(e.message) }
+  }
+  return (
+    <div className="ws-switch">
+      <button className="ws-current" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className="ws-avatar">{label[0].toUpperCase()}</span>
+        <span className="ws-label"><b>{label}</b><small>{kind} · {me.role}</small></span>
+        <span className="ws-caret">▾</span>
+      </button>
+      {open && (
+        <div className="ws-menu card">
+          {me.workspaces.map((w) => (
+            <button key={w.slug} className={`ws-item ${me.scope === '@' + w.slug ? 'on' : ''}`} onClick={() => pick(w.slug)}>
+              <span className="ws-avatar sm">{w.name[0].toUpperCase()}</span>
+              <span className="ws-label"><b>{w.name}</b><small>{w.kind === 'org' ? 'Organization' : 'Personal'} · {w.role}</small></span>
+            </button>
+          ))}
+          {me.server && (
+            <button className={`ws-item ${!me.scope ? 'on' : ''}`} onClick={() => pick('server')}>
+              <span className="ws-avatar sm">S</span>
+              <span className="ws-label"><b>Server</b><small>Repos folder & log files</small></span>
+            </button>
+          )}
+          <button className="ws-item new" onClick={create}>+ New organization</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function GetStarted({ me }) {
+  const org = me.workspace?.kind === 'org'
+  return (
+    <div className="card panel get-started">
+      <h3>Welcome to {me.workspace?.name || 'Tracebase'}</h3>
+      <p className="muted">Three steps and Tracebase starts explaining your errors with the code that caused them.</p>
+      <ol>
+        <li><a href="#repos"><b>Connect your code</b></a>: link GitHub and pick repositories (private ones too). They're indexed for search and error explanations.</li>
+        <li><a href="#projects"><b>Connect an app</b></a>: one script tag, a Node/Python snippet or a log upload sends its errors here.</li>
+        <li>{org
+          ? <><a href="#team"><b>Invite your team</b></a>: add developers by email and choose what each one sees.</>
+          : <><b>Working with a team?</b> Create an organization from the workspace menu (top left) and invite developers there.</>}</li>
+      </ol>
+    </div>
+  )
 }

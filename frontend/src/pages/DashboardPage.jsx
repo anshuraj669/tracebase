@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api, short } from '../api'
 import Icon from '../components/Icon'
 
 const PALETTE = ['var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)', 'var(--c6)']
@@ -45,7 +45,7 @@ export default function DashboardPage({ stats, onOpen, onAsk }) {
                   const top = Object.entries(r.languages || {}).sort((a, b) => b[1] - a[1])[0]
                   return (
                     <tr key={r.name}>
-                      <td className="strong">{r.name}</td>
+                      <td className="strong">{short(r.name)}</td>
                       <td><span className={`kindtag ${r.kind}`}>{r.kind}</span></td>
                       <td>{r.files}</td>
                       <td><span className="num-pill">{r.chunks}</span></td>
@@ -84,7 +84,7 @@ export default function DashboardPage({ stats, onOpen, onAsk }) {
               <span className={`sev ${f.severity.toLowerCase()}`}>{f.severity}</span>
               <span className="mini-main">
                 <b>{f.rule}</b>
-                <span className="muted small loc">{f.repo}/{f.path}:{f.line}</span>
+                <span className="muted small loc">{short(f.repo)}/{f.path}:{f.line}</span>
               </span>
             </button>
           ))}

@@ -16,6 +16,7 @@ services:
       TRACEBASE_GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}          # optional: "Continue with GitHub" + connect repos
       TRACEBASE_GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       TRACEBASE_PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080} # where people open it (GitHub's callback URL)
+      TRACEBASE_OPEN_SIGNUP: ${OPEN_SIGNUP:-0}                   # 1: anyone can sign up (own private workspace)
       TRACEBASE_ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}                # optional: your own ntfy/Slack webhook
       TRACEBASE_DB_KEY: ${DB_KEY:-}                              # optional: encrypt the database (keep the key safe)
     extra_hosts: ["host.docker.internal:host-gateway"]

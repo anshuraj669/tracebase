@@ -129,6 +129,8 @@ def _turned_off_since(ch: dict) -> bool:
 
 def for_group(g: dict, code: list[dict]) -> list[dict]:
     """Flag changes that are suspects for the current incident of this error group, best first."""
+    if (g.get("service") or "").startswith("@"):  # Flagsmith is the server's: never a workspace's suspect
+        return []
     first = incident_start(g)
     if not first:
         return []

@@ -20,6 +20,7 @@ services:
       TRACEBASE_GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"   # "Continue with GitHub" + connect GitHub repos
       TRACEBASE_GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
       TRACEBASE_PUBLIC_URL: "https://${DOMAIN}"
+      TRACEBASE_OPEN_SIGNUP: "${OPEN_SIGNUP:-1}"   # anyone can sign up into a private personal workspace
       TRACEBASE_LLM_PROVIDER: ${LLM_PROVIDER:-none}             # none | ollama | openai (see README)
       TRACEBASE_LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama:11434}
       TRACEBASE_LLM_MODEL: ${LLM_MODEL:-llama3.1}

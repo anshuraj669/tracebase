@@ -82,6 +82,9 @@ class Settings:
     # OAuth Apps) whose callback URL is <PUBLIC_URL>/api/auth/github/callback. Team mode only.
     github_client_id: str = field(default_factory=lambda: _env("GITHUB_CLIENT_ID", ""))
     github_client_secret: str = field(default_factory=lambda: _env("GITHUB_CLIENT_SECRET", ""))
+    # Team mode: anyone may create an account with Google or GitHub and gets a private personal workspace (and can
+    # create organizations). Off: only invited emails get in.
+    open_signup: bool = field(default_factory=lambda: _env("OPEN_SIGNUP", "0") == "1")
     # The address people open Tracebase at, e.g. https://tracebase.example.com (for the GitHub callback URL)
     public_url: str = field(default_factory=lambda: _env("PUBLIC_URL", "").rstrip("/"))
 

@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, alerts, github, google_auth, privacy, projects, scheduler, team
+from . import __version__, alerts, github, google_auth, privacy, projects, scheduler, team, workspaces
 from .reuse.bundle import bundle as make_bundle
 from .reuse.retrieve import find_examples
 from .reuse.stack import PRIMARY, detect as detect_stack
@@ -327,7 +327,7 @@ async def logs_ingest(request: Request, service: str | None = None) -> dict:
 
 @app.post("/api/logs/collect")
 def logs_collect() -> dict:
-    team.require_admin()
+    team.require_server_admin()
     return {"files": collector.collect_files(), "docker": collector.collect_docker()}
 
 
@@ -412,7 +412,7 @@ async def flags_webhook(request: Request) -> dict:
     if secret:
         if not flag_store.valid_signature(body, request.headers.get("x-flagsmith-signature"), secret):
             raise HTTPException(401, "bad X-Flagsmith-Signature (check TRACEBASE_FLAGSMITH_WEBHOOK_SECRET)")
-    elif team.enabled() and not team.current().is_admin:
+    elif team.enabled() and not team.current().is_server_admin:
         raise HTTPException(401, "set TRACEBASE_FLAGSMITH_WEBHOOK_SECRET and the same secret on the Flagsmith webhook")
     try:
         payload = json.loads(body or b"null")
@@ -455,7 +455,7 @@ def logs_group_flags(gid: str) -> dict:
     return {"group": g["code"], "suspects": flag_suspects.for_group(g, code),
             "rollbacks": flag_store.rollbacks(g["id"]), "flagsmith_connected": flagsmith_api.configured(),
             # turning a flag off is for admins: members see the suspect, not a button that would be refused
-            "can_change_flags": flagsmith_api.configured() and team.current().is_admin}
+            "can_change_flags": flagsmith_api.configured() and team.current().is_server_admin}
 
 
 class RollbackReq(BaseModel):
@@ -466,7 +466,7 @@ class RollbackReq(BaseModel):
 @app.post("/api/logs/groups/{gid}/rollback")
 def logs_group_rollback(gid: str, body: RollbackReq) -> dict:
     """Turn off the flag a change turned on (after the person approved it), then watch whether the error stops."""
-    team.require_admin()
+    team.require_server_admin()
     g = _group_or_404(gid)
     if not body.confirm:
         raise HTTPException(400, "a flag is only changed with confirm=true, after the person approved it")
@@ -497,7 +497,7 @@ class GoogleReq(BaseModel):
 @app.get("/api/auth/config")
 def auth_config() -> dict:
     return {"team": team.enabled(), "google_client_id": settings.google_client_id if team.google_enabled() else None,
-            "github": github.enabled()}
+            "github": github.enabled(), "open_signup": team.enabled() and settings.open_signup}
 
 
 @app.post("/api/auth/google")
@@ -508,7 +508,7 @@ def auth_google(body: GoogleReq) -> dict:
         claims = google_auth.verify(body.credential)
     except google_auth.GoogleAuthError as e:
         raise HTTPException(401, str(e))
-    u = team.user_for_email(claims["email"])
+    u = team.user_for_email(claims["email"], claims.get("name"))
     if not u:
         raise HTTPException(403, f"{claims['email']} isn't a member of this Tracebase yet. Ask an admin to invite "
                                  "this email (Team page, or `tracebase team add <name> --email ...`).")
@@ -643,7 +643,7 @@ def github_add(body: GitHubRepoReq) -> dict:
         raise HTTPException(409, str(e))
     except github.GitHubError as e:
         raise HTTPException(400, str(e))
-    team.log("github_repo_added", github.PREFIX + body.full_name.strip())
+    team.log("github_repo_added", r.get("name"))
     return r
 
 
@@ -651,9 +651,10 @@ def github_add(body: GitHubRepoReq) -> dict:
 def github_sync(full_name: str) -> dict:
     _github_on()
     team.require_admin()
-    if not row("SELECT 1 FROM github_repos WHERE full_name=?", (full_name,)):
+    name = github.find(full_name)
+    if not name:
         raise HTTPException(404, f"{full_name} isn't connected")
-    github.background(github.sync, full_name)
+    github.background(github.sync, name)
     return {"status": "started"}
 
 
@@ -684,53 +685,62 @@ class ProjectReq(BaseModel):
     platform: str = "other"
 
 
+def _project_out(p: dict) -> dict:
+    """Projects are shown by their short name in a workspace; `service` is the name their logs are filed under."""
+    return {**p, "name": team.short(p["name"]), "service": p["name"]}
+
+
 @app.get("/api/projects")
 def projects_list() -> list[dict]:
-    return [p for p in projects.list_all() if team.can_service(p["name"])]
+    return [_project_out(p) for p in projects.list_all() if team.can_service(p["name"])]
 
 
 @app.get("/api/projects/{name}")
 def project_get(name: str) -> dict:
-    team.require_service(name)
-    p = next((x for x in projects.list_all() if x["name"] == name), None)
+    full = team.qualify(name)
+    team.require_service(full)
+    p = next((x for x in projects.list_all() if x["name"] == full), None)
     if not p:
         raise HTTPException(404, f"no project {name}")
-    return p
+    return _project_out(p)
 
 
 @app.post("/api/projects")
 def project_create(body: ProjectReq) -> dict:
     team.require_admin()
     try:
-        p, key = projects.create(body.name, body.platform, team.current().name)
+        p, key = projects.create(body.name, body.platform, team.current().name, team.current().scope)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except FileExistsError:
         raise HTTPException(409, f"a project called {body.name} already exists")
     team.log("project_created", None, name=p["name"], platform=p["platform"])
-    return {**p, "key": key, "note": "shown once: put it in the app's configuration"}
+    return {**_project_out(p), "key": key, "note": "shown once: put it in the app's configuration"}
+
+
+def _own_project(name: str) -> str:
+    full = team.qualify(name)
+    if not team.can_service(full) or not projects.get(full):
+        raise HTTPException(404, f"no project {name}")
+    return full
 
 
 @app.post("/api/projects/{name}/rotate")
 def project_rotate(name: str) -> dict:
     team.require_admin()
-    try:
-        key = projects.rotate(name)
-    except KeyError:
-        raise HTTPException(404, f"no project {name}")
-    team.log("project_key_rotated", None, name=name)
-    return {**projects.get(name), "key": key}
+    full = _own_project(name)
+    key = projects.rotate(full)
+    team.log("project_key_rotated", None, name=full)
+    return {**_project_out(projects.get(full)), "key": key}
 
 
 @app.delete("/api/projects/{name}")
 def project_delete(name: str, delete_data: bool = False) -> dict:
     team.require_admin()
-    try:
-        projects.delete(name)
-    except KeyError:
-        raise HTTPException(404, f"no project {name}")
-    res = privacy.forget_service(name) if delete_data else {}
-    team.log("project_deleted", None, name=name, delete_data=delete_data)
+    full = _own_project(name)
+    projects.delete(full)
+    res = privacy.forget_service(full) if delete_data else {}
+    team.log("project_deleted", None, name=full, delete_data=delete_data)
     return {"deleted": name, "data": res}
 
 
@@ -738,12 +748,11 @@ def project_delete(name: str, delete_data: bool = False) -> dict:
 def project_test(name: str) -> dict:
     """Sends one sample error as the project would, to check the pipeline end to end."""
     team.require_admin()
-    if not projects.get(name):
-        raise HTTPException(404, f"no project {name}")
+    full = _own_project(name)
     res = collector.ingest_payload({"events": [{
         "level": "error", "message": "Tracebase test event: your project is connected",
-        "stack": ["context: sent from the Connect a project page"]}]}, name, name)
-    projects.record(name, res["events"])
+        "stack": ["context: sent from the Connect a project page"]}]}, full, full)
+    projects.record(full, res["events"])
     return {"ok": True, **res, "new_groups": [f"E-{g}" for g in res["new_groups"]]}
 
 
@@ -764,19 +773,157 @@ class EventReq(BaseModel):
 @app.get("/api/team/me")
 def team_me() -> dict:
     u = team.current()
-    return {"name": u.name, "role": u.role, "repos": list(u.patterns), "team_mode": team.enabled(),
-            "visible_repos": team.allowed_repos()}
+    out = {"name": u.name, "role": u.role, "repos": list(u.patterns), "team_mode": team.enabled(),
+           "visible_repos": team.allowed_repos(), "scope": u.scope, "workspace": None, "workspaces": [],
+           "server": False}
+    if team.enabled():
+        base = team.from_token_user(u.name)
+        out["server"] = bool(base and workspaces.has_server_access(base))
+        out["workspaces"] = workspaces.for_user(u.name)
+        if u.scope and u.scope != workspaces.NONE:
+            out["workspace"] = workspaces.get(u.scope[1:])
+    return out
+
+
+# ---------------------------------------------------------------- workspaces (personal and organizations)
+class WorkspaceReq(BaseModel):
+    name: str
+    slug: str | None = None
+
+
+class InviteReq(BaseModel):
+    email: str
+    role: str = "member"
+    repos: list[str] = ["*"]
+
+
+class MemberAccessReq(BaseModel):
+    role: str = "member"
+    repos: list[str] = ["*"]
+
+
+def _workspace() -> str:
+    """The slug of the workspace this request is for (403 in the server's scope)."""
+    s = team.current().scope
+    if not s or s == workspaces.NONE:
+        raise HTTPException(400, "pick a workspace first (X-Tracebase-Workspace)")
+    return s[1:]
+
+
+@app.get("/api/workspaces")
+def workspaces_mine() -> list[dict]:
+    return workspaces.for_user(team.current().name)
+
+
+@app.post("/api/workspaces")
+def workspace_create(body: WorkspaceReq) -> dict:
+    me = team.current().name
+    if not row("SELECT 1 FROM users WHERE name=?", (me,)):
+        raise HTTPException(400, "sign in with Google or GitHub (not the admin token) to create a workspace")
+    try:
+        w = workspaces.create(body.name, me, "org", body.slug)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileExistsError:
+        raise HTTPException(409, f"the address {body.slug} is taken")
+    team.log("workspace_created", None, slug=w["slug"])
+    return w
+
+
+@app.get("/api/workspace")
+def workspace_info() -> dict:
+    slug = _workspace()
+    out = {**workspaces.get(slug), "role": team.current().role}
+    if team.current().is_admin:
+        out.update(workspaces.members(slug))
+    return out
+
+
+@app.put("/api/workspace")
+def workspace_rename(body: WorkspaceReq) -> dict:
+    team.require_admin()
+    slug = _workspace()
+    try:
+        workspaces.rename(slug, body.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return workspaces.get(slug)
+
+
+@app.delete("/api/workspace")
+def workspace_delete(confirm: str = "") -> dict:
+    team.require_admin()
+    slug = _workspace()
+    if confirm != slug:
+        raise HTTPException(400, f"to delete everything in this workspace, pass confirm={slug}")
+    try:
+        res = workspaces.delete(slug)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    team.log("workspace_deleted", None, slug=slug)
+    return {"deleted": slug, **res}
+
+
+@app.post("/api/workspace/invites")
+def workspace_invite(body: InviteReq) -> dict:
+    team.require_admin()
+    slug = _workspace()
+    try:
+        res = workspaces.invite(slug, body.email, body.role, body.repos, team.current().name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileExistsError as e:
+        raise HTTPException(409, str(e))
+    team.log("workspace_invite", None, workspace=slug, email=body.email.strip().lower(), role=body.role)
+    return res
+
+
+@app.delete("/api/workspace/invites/{email}")
+def workspace_cancel_invite(email: str) -> dict:
+    team.require_admin()
+    try:
+        workspaces.cancel_invite(_workspace(), email)
+    except KeyError:
+        raise HTTPException(404, f"no invite for {email}")
+    return {"ok": True}
+
+
+@app.put("/api/workspace/members/{name}")
+def workspace_set_member(name: str, body: MemberAccessReq) -> dict:
+    team.require_admin()
+    try:
+        workspaces.set_member(_workspace(), name, body.role, body.repos)
+    except KeyError:
+        raise HTTPException(404, f"{name} isn't in this workspace")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.delete("/api/workspace/members/{name}")
+def workspace_remove_member(name: str) -> dict:
+    me = team.current()
+    if name != me.name:  # anyone may leave; only admins remove others
+        team.require_admin()
+    try:
+        workspaces.remove_member(_workspace(), name)
+    except KeyError:
+        raise HTTPException(404, f"{name} isn't in this workspace")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    team.log("workspace_member_removed", None, workspace=_workspace(), name=name)
+    return {"ok": True}
 
 
 @app.get("/api/team/users")
 def team_users() -> list[dict]:
-    team.require_admin()
+    team.require_server_admin()
     return team.list_users()
 
 
 @app.post("/api/team/users")
 def team_add(body: MemberReq) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         token = team.add_user(body.name, body.repos, body.role, body.email)
     except ValueError as e:
@@ -789,7 +936,7 @@ def team_add(body: MemberReq) -> dict:
 
 @app.put("/api/team/users/{name}/repos")
 def team_repos(name: str, repos: list[str]) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         team.update_repos(name, repos)
     except KeyError:
@@ -804,7 +951,7 @@ class EmailReq(BaseModel):
 
 @app.put("/api/team/users/{name}/email")
 def team_email(name: str, body: EmailReq) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         team.set_email(name, body.email)
     except ValueError as e:
@@ -817,7 +964,7 @@ def team_email(name: str, body: EmailReq) -> dict:
 
 @app.post("/api/team/users/{name}/rotate")
 def team_rotate(name: str) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         token = team.rotate(name)
     except KeyError:
@@ -828,7 +975,7 @@ def team_rotate(name: str) -> dict:
 
 @app.delete("/api/team/users/{name}")
 def team_remove(name: str) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         team.remove_user(name)
     except KeyError:
@@ -839,7 +986,7 @@ def team_remove(name: str) -> dict:
 
 @app.get("/api/team/audit")
 def team_audit(user: str | None = None, action: str | None = None, limit: int = Query(100, le=1000)) -> list[dict]:
-    team.require_admin()
+    team.require_server_admin()
     return team.audit(user, action, limit)
 
 
@@ -866,13 +1013,13 @@ class WipeReq(BaseModel):
 
 @app.get("/api/data/summary")
 def data_summary() -> dict:
-    team.require_admin()
+    team.require_server_admin()
     return privacy.summary()
 
 
 @app.post("/api/data/prune")
 def data_prune() -> dict:
-    team.require_admin()
+    team.require_server_admin()
     res = privacy.prune()
     team.log("data_prune", None, **res)
     return {"deleted": res}
@@ -880,7 +1027,7 @@ def data_prune() -> dict:
 
 @app.delete("/api/data/repos/{name:path}")
 def data_forget_repo(name: str) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         res = privacy.forget_repo(name)
     except ValueError as e:
@@ -891,7 +1038,7 @@ def data_forget_repo(name: str) -> dict:
 
 @app.post("/api/data/repos/{name:path}/restore")
 def data_restore_repo(name: str) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         res = privacy.restore_repo(name)
     except KeyError:
@@ -902,7 +1049,7 @@ def data_restore_repo(name: str) -> dict:
 
 @app.delete("/api/data/services/{service}")
 def data_forget_service(service: str, exclude: bool = False) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         res = privacy.forget_service(service, exclude=exclude)
     except ValueError as e:
@@ -913,7 +1060,7 @@ def data_forget_service(service: str, exclude: bool = False) -> dict:
 
 @app.post("/api/data/services/{service}/restore")
 def data_restore_service(service: str) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         res = privacy.restore_service(service)
     except KeyError:
@@ -924,7 +1071,7 @@ def data_restore_service(service: str) -> dict:
 
 @app.post("/api/data/purge")
 def data_purge(body: PurgeReq) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     try:
         res = privacy.purge_matching(body.match, body.service, body.dry_run)
     except ValueError as e:
@@ -936,7 +1083,7 @@ def data_purge(body: PurgeReq) -> dict:
 
 @app.get("/api/data/export")
 def data_export(service: str | None = None, match: str | None = None) -> StreamingResponse:
-    team.require_admin()
+    team.require_server_admin()
     if match is not None and len(match.strip()) < 4:
         raise HTTPException(400, "give at least 4 characters to match")
     team.log("data_export", None, service=service, match=bool(match))
@@ -947,7 +1094,7 @@ def data_export(service: str | None = None, match: str | None = None) -> Streami
 
 @app.post("/api/data/wipe")
 def data_wipe(body: WipeReq) -> dict:
-    team.require_admin()
+    team.require_server_admin()
     if body.confirm != "delete everything":
         raise HTTPException(400, 'send {"confirm": "delete everything"} to wipe all stored data')
     res = privacy.wipe(keep_team=body.keep_team)

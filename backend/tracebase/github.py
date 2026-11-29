@@ -147,7 +147,7 @@ def member_for(prof: dict) -> dict | None:
     for email in prof["emails"]:
         if email.endswith("@users.noreply.github.com"):
             continue
-        u = team.user_for_email(email)
+        u = team.user_for_email(email, prof.get("name"))
         if u:
             return {**u, "email": email}
     return None
@@ -188,14 +188,24 @@ def forget_account(user: str) -> None:
 
 
 # ------------------------------------------------------------------ repositories
-def repo_dir(full_name: str) -> Path:
-    return settings.github_dir / full_name
+def _ws() -> str:
+    """'' for the server, '@slug' for the workspace this request is in."""
+    return team.current().scope or ""
+
+
+def indexed_name(full_name: str, ws: str) -> str:
+    return f"{ws}/{full_name}" if ws else PREFIX + full_name
+
+
+def repo_dir(name: str) -> Path:
+    """github/owner/repo -> <github_dir>/owner/repo ; @slug/owner/repo -> <github_dir>/@slug/owner/repo"""
+    return settings.github_dir / (name[len(PREFIX):] if name.startswith(PREFIX) else name)
 
 
 def available(user: str, q: str = "") -> list[dict]:
     """The repos this GitHub account can read (most recently pushed first)."""
     token = _token(user)
-    have = {r["full_name"] for r in rows("SELECT full_name FROM github_repos")}
+    have = {r["full_name"] for r in rows("SELECT full_name FROM github_repos WHERE workspace=?", (_ws(),))}
     out: list[dict] = []
     for page in (1, 2, 3):
         batch = api("/user/repos", token, {"per_page": 100, "page": page, "sort": "pushed",
@@ -210,12 +220,17 @@ def available(user: str, q: str = "") -> list[dict]:
 
 
 def connected() -> list[dict]:
-    out = rows("SELECT full_name, default_branch, private, html_url, added_by, added_at, status, last_sync_at,"
-               " last_error, head FROM github_repos ORDER BY full_name")
+    """This scope's connected repos that the current user may see."""
+    out = rows("SELECT name, full_name, default_branch, private, html_url, added_by, added_at, status, last_sync_at,"
+               " last_error, head FROM github_repos WHERE workspace=? ORDER BY full_name", (_ws(),))
     for r in out:
-        r["name"] = PREFIX + r["full_name"]
         r["private"] = bool(r["private"])
     return [r for r in out if team.can(r["name"])]
+
+
+def _find(full_name: str) -> dict | None:
+    return row("SELECT name, full_name FROM github_repos WHERE workspace=? AND lower(full_name)=lower(?)",
+               (_ws(), full_name.strip().strip("/")))
 
 
 def add(full_name: str, user: str) -> dict:
@@ -225,21 +240,22 @@ def add(full_name: str, user: str) -> dict:
     if not FULL_NAME.match(full_name):
         raise ValueError("use the owner/repo form, e.g. acme/shop-api")
     info = api(f"/repos/{full_name}", _token(user))
-    full_name = info["full_name"]
-    if row("SELECT 1 FROM github_repos WHERE lower(full_name)=lower(?)", (full_name,)):
+    full_name, ws = info["full_name"], _ws()
+    if _find(full_name):
         raise FileExistsError(f"{full_name} is already connected")
+    name = indexed_name(full_name, ws)
     with tx() as c:
-        c.execute("INSERT INTO github_repos(full_name, default_branch, private, html_url, added_by, added_at, status)"
-                  " VALUES(?,?,?,?,?,?,'cloning')", (full_name, info.get("default_branch") or "main",
-                                                     int(bool(info.get("private"))), info.get("html_url"), user,
-                                                     iso(now())))
+        c.execute("INSERT INTO github_repos(name, workspace, full_name, default_branch, private, html_url, added_by,"
+                  " added_at, status) VALUES(?,?,?,?,?,?,?,?,'cloning')",
+                  (name, ws, full_name, info.get("default_branch") or "main", int(bool(info.get("private"))),
+                   info.get("html_url"), user, iso(now())))
     try:  # connecting it again after "Forget this repo" on the Data page
         from .privacy import restore_repo
-        restore_repo(PREFIX + full_name)
+        restore_repo(name)
     except KeyError:
         pass
-    background(sync, full_name)
-    return next(r for r in connected() if r["full_name"] == full_name) if team.can(PREFIX + full_name) else {}
+    background(sync, name)
+    return next((r for r in connected() if r["name"] == name), {"name": name, "full_name": full_name})
 
 
 def _git_env(token: str) -> dict:
@@ -264,16 +280,16 @@ def background(fn, *args) -> None:
     threading.Thread(target=fn, args=args, daemon=True, name=f"github:{fn.__name__}").start()
 
 
-def sync(full_name: str) -> dict:
-    """Clone (first time) or pull the default branch, then index it."""
-    r = row("SELECT full_name, default_branch, added_by FROM github_repos WHERE full_name=?", (full_name,))
+def sync(name: str) -> dict:
+    """Clone (first time) or pull the default branch, then index it. `name` as indexed (see indexed_name)."""
+    r = row("SELECT name, full_name, default_branch, added_by FROM github_repos WHERE name=?", (name,))
     if not r:
         return {"error": "not connected"}
     with _lock:
-        if full_name in _syncing:
+        if name in _syncing:
             return {"status": "already syncing"}
-        _syncing.add(full_name)
-    dest = repo_dir(full_name)
+        _syncing.add(name)
+    dest = repo_dir(name)
     try:
         token = _token(r["added_by"])
         branch = r["default_branch"]
@@ -286,39 +302,44 @@ def sync(full_name: str) -> dict:
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.parent.mkdir(parents=True, exist_ok=True)
             _git(["clone", "--quiet", "--single-branch", "--branch", branch, "--",
-                  f"{GIT_BASE}/{full_name}.git", str(tmp)], token)
+                  f"{GIT_BASE}/{r['full_name']}.git", str(tmp)], token)
             shutil.rmtree(dest, ignore_errors=True)
             tmp.rename(dest)
         head = _git(["rev-parse", "--short", "HEAD"], token, dest).strip()
-        _index(full_name)
-        _set(full_name, status="ready", last_error=None, last_sync_at=iso(now()), head=head)
+        _index(name)
+        _set(name, status="ready", last_error=None, last_sync_at=iso(now()), head=head)
         return {"status": "ready", "head": head}
     except (GitHubError, OSError, subprocess.TimeoutExpired) as e:
-        log.warning("github sync %s failed: %s", full_name, e)
-        _set(full_name, status="error", last_error=str(e)[:300])
+        log.warning("github sync %s failed: %s", name, e)
+        _set(name, status="error", last_error=str(e)[:300])
         return {"status": "error", "error": str(e)}
     finally:
         with _lock:
-            _syncing.discard(full_name)
+            _syncing.discard(name)
 
 
-def _index(full_name: str) -> None:
+def _index(name: str) -> None:
     from .code import indexer
     from .code.sources import DirSource
-    name = PREFIX + full_name
     with indexer.lock():
-        indexer.index_repo(name, DirSource(name, repo_dir(full_name)))
+        indexer.index_repo(name, DirSource(name, repo_dir(name)))
 
 
-def _set(full_name: str, **cols) -> None:
+def _set(name: str, **cols) -> None:
     with tx() as c:
-        c.execute(f"UPDATE github_repos SET {', '.join(f'{k}=?' for k in cols)} WHERE full_name=?",
-                  (*cols.values(), full_name))
+        c.execute(f"UPDATE github_repos SET {', '.join(f'{k}=?' for k in cols)} WHERE name=?",
+                  (*cols.values(), name))
 
 
 def sync_all() -> None:
-    for r in rows("SELECT full_name FROM github_repos"):
-        sync(r["full_name"])
+    for r in rows("SELECT name FROM github_repos"):
+        sync(r["name"])
+
+
+def find(full_name: str) -> str | None:
+    """The indexed name of a repo connected in the current scope."""
+    r = _find(full_name)
+    return r["name"] if r else None
 
 
 def remove(full_name: str) -> dict:
@@ -326,13 +347,12 @@ def remove(full_name: str) -> dict:
     from .code import indexer
     from .embeddings import vector_index
     from .privacy import _delete_repo_rows
-    r = row("SELECT full_name FROM github_repos WHERE lower(full_name)=lower(?)", (full_name,))
-    if not r:
+    name = find(full_name)
+    if not name:
         raise KeyError(full_name)
-    full_name = r["full_name"]
     with tx() as c:
-        c.execute("DELETE FROM github_repos WHERE full_name=?", (full_name,))
-    dest = repo_dir(full_name)
+        c.execute("DELETE FROM github_repos WHERE name=?", (name,))
+    dest = repo_dir(name)
     shutil.rmtree(dest, ignore_errors=True)
     try:
         dest.parent.rmdir()  # the owner folder, once empty
@@ -340,6 +360,6 @@ def remove(full_name: str) -> dict:
         pass
     with indexer.lock():
         with tx() as c:
-            n = _delete_repo_rows(c, PREFIX + full_name)
+            n = _delete_repo_rows(c, name)
     vector_index.mark_dirty()
-    return {"repo": PREFIX + full_name, "deleted": n}
+    return {"repo": name, "deleted": n}

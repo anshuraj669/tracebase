@@ -6,10 +6,20 @@ export const auth = {
   clear: () => { try { localStorage.removeItem(TOKEN_KEY) } catch { /* ignore */ } },
 }
 
+// The workspace this browser works in ("acme", or "server" for the server's own repos and logs); empty = default
+const WS_KEY = 'tracebase_workspace'
+export const workspace = {
+  get: () => { try { return localStorage.getItem(WS_KEY) || '' } catch { return '' } },
+  set: (slug) => { try { slug ? localStorage.setItem(WS_KEY, slug) : localStorage.removeItem(WS_KEY) } catch { /* ignore */ } },
+}
+// "@acme/shop-api" -> "shop-api": a workspace's names are shown without the workspace
+export const short = (name) => (typeof name === 'string' ? name.replace(/^@[^/]+\//, '') : name)
+
 async function req(method, url, body, token = auth.get(), raw = false) {
   const headers = {}
   if (body) headers['Content-Type'] = raw ? 'text/plain' : 'application/json'
   if (token) headers.Authorization = `Bearer ${token}`
+  if (token && workspace.get()) headers['X-Tracebase-Workspace'] = workspace.get()
   const res = await fetch(url, { method, headers, body: body ? (raw ? body : JSON.stringify(body)) : undefined })
   const data = await res.json().catch(() => ({}))
   if (res.status === 401) window.dispatchEvent(new Event('tracebase:signin'))
@@ -38,6 +48,16 @@ export const api = {
   authConfig: () => req('GET', '/api/auth/config', undefined, ''),
   googleSignIn: (credential) => req('POST', '/api/auth/google', { credential }, ''),
   signOut: () => req('DELETE', '/api/auth/session').catch(() => {}),
+  // Workspaces
+  workspaces: () => req('GET', '/api/workspaces'),
+  createWorkspace: (name, slug) => req('POST', '/api/workspaces', { name, slug: slug || null }),
+  workspaceInfo: () => req('GET', '/api/workspace'),
+  renameWorkspace: (name) => req('PUT', '/api/workspace', { name }),
+  deleteWorkspace: (confirm) => req('DELETE', `/api/workspace?${qs({ confirm })}`),
+  inviteToWorkspace: (email, role, repos) => req('POST', '/api/workspace/invites', { email, role, repos }),
+  cancelInvite: (email) => req('DELETE', `/api/workspace/invites/${encodeURIComponent(email)}`),
+  setWorkspaceMember: (name, role, repos) => req('PUT', `/api/workspace/members/${encodeURIComponent(name)}`, { role, repos }),
+  removeWorkspaceMember: (name) => req('DELETE', `/api/workspace/members/${encodeURIComponent(name)}`),
   githubStart: () => req('GET', '/api/auth/github/start', undefined, ''),
   githubExchange: (code) => req('POST', '/api/auth/github/exchange', { code }, ''),
   // Connected GitHub repositories

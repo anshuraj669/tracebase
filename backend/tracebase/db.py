@@ -108,7 +108,9 @@ CREATE TABLE IF NOT EXISTS github_accounts (
     connected_at TEXT
 );
 CREATE TABLE IF NOT EXISTS github_repos (
-    full_name TEXT PRIMARY KEY,             -- owner/repo; indexed as github/owner/repo
+    name TEXT PRIMARY KEY,                  -- as indexed: github/owner/repo (server) or @slug/owner/repo
+    workspace TEXT NOT NULL DEFAULT '',     -- '' = the server, '@slug' = a workspace
+    full_name TEXT NOT NULL,                -- owner/repo on GitHub
     default_branch TEXT NOT NULL DEFAULT 'main',
     private INTEGER NOT NULL DEFAULT 0,
     html_url TEXT,
@@ -118,6 +120,31 @@ CREATE TABLE IF NOT EXISTS github_repos (
     last_sync_at TEXT,
     last_error TEXT,
     head TEXT
+);
+-- workspaces: personal and organization spaces (workspaces.py); their data is named "@slug/..."
+CREATE TABLE IF NOT EXISTS workspaces (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'org',       -- personal | org
+    created_by TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS members (
+    workspace TEXT NOT NULL REFERENCES workspaces(slug) ON DELETE CASCADE,
+    user_name TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member',    -- admin | member
+    repos TEXT NOT NULL DEFAULT '["*"]',    -- patterns within the workspace
+    added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (workspace, user_name)
+);
+CREATE TABLE IF NOT EXISTS invites (
+    workspace TEXT NOT NULL REFERENCES workspaces(slug) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    repos TEXT NOT NULL DEFAULT '["*"]',
+    invited_by TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (workspace, email)
 );
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY,
@@ -299,6 +326,11 @@ COLUMNS = [("users", "email", "TEXT")]
 
 
 def _add_columns(conn) -> None:
+    # github_repos before workspaces (never released): rebuilt with its new key; clones are re-synced
+    have = {r[1] for r in conn.execute("PRAGMA table_info(github_repos)").fetchall()}
+    if have and "name" not in have:
+        conn.execute("DROP TABLE github_repos")
+        conn.executescript(SCHEMA)
     for table, col, decl in COLUMNS:
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if col not in have:

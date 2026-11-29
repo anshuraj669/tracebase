@@ -105,6 +105,14 @@ curl -s https://tracebase-demo.duckdns.org/api/team/users -H "Authorization: Bea
 They paste their token in the web page, or run `tracebase login <token> --url https://…` on their machine.
 They can also connect their AI agent with `tracebase connect claude`.
 
+### Accounts and workspaces
+
+With `OPEN_SIGNUP=1` (the default in `docker-compose.prod.yml`), any developer can sign up with Google or GitHub and
+gets a private personal workspace; anyone can create an organization and invite their team (Team page, as an
+admin of that organization). Workspaces never see each other's data. The server's own repos folder and log files
+stay with the server's admins (the admin token and `ADMIN_EMAILS`) and the members you add on the server's Team page:
+pick **Server** in the workspace menu. `OPEN_SIGNUP=0` makes the server invite-only.
+
 ### Continue with Google
 
 People can sign in with their Google account instead of pasting a token:

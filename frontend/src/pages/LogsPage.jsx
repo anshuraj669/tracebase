@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api } from '../api'
+import { api, short } from '../api'
 import Icon from '../components/Icon'
 
 const RANGES = [
@@ -71,7 +71,7 @@ export default function LogsPage({ onOpen, stats, selected }) {
             </select>
             <select value={service} onChange={(e) => setService(e.target.value)} aria-label="Service">
               <option value="">All services</option>
-              {services.map((s) => <option key={s.service} value={s.service}>{s.service} ({s.errors || 0})</option>)}
+              {services.map((s) => <option key={s.service} value={s.service}>{short(s.service)} ({s.errors || 0})</option>)}
             </select>
             <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by message…" aria-label="Filter by message" />
           </div>
@@ -84,7 +84,7 @@ export default function LogsPage({ onOpen, stats, selected }) {
                 <span className="err-code">{g.code}</span>
                 <span className="err-main">
                   <b>{g.title}</b>
-                  <span className="muted small">{g.service} · first {when(g.first_seen)} · last {when(g.last_seen)}</span>
+                  <span className="muted small">{short(g.service)} · first {when(g.first_seen)} · last {when(g.last_seen)}</span>
                 </span>
                 {g.spike && <span className="badge spike">▲ spike</span>}
                 <span className={`badge st-${g.status}`}>{g.status}</span>
@@ -168,7 +168,7 @@ function ErrorDetail({ code, onBack, onOpen, onChange }) {
         <button className="link-btn" onClick={onBack}>← All errors</button>
         <h2><span className="err-code">{g.code}</span> {g.title}</h2>
         <p className="muted">
-          <b>{g.service}</b> · {g.count.toLocaleString()} times · first {g.first_seen.replace('T', ' ')} · last {g.last_seen.replace('T', ' ')} · <span className={`badge st-${g.status}`}>{g.status}</span>
+          <b>{short(g.service)}</b> · {g.count.toLocaleString()} times · first {g.first_seen.replace('T', ' ')} · last {g.last_seen.replace('T', ' ')} · <span className={`badge st-${g.status}`}>{g.status}</span>
         </p>
         <div className="err-actions">
           {g.status !== 'resolved' && <button className="primary btn" onClick={() => setStatus('resolved')}>Mark resolved</button>}
@@ -210,7 +210,7 @@ function ErrorDetail({ code, onBack, onOpen, onChange }) {
               <div className="card panel">
                 <h4>Meanwhile in other services</h4>
                 <ul className="events">
-                  {x.events.map((e, i) => <li key={i}><span className="muted mono">{e.ts.slice(11, 19)}</span> <b>{e.service}</b> {e.message}</li>)}
+                  {x.events.map((e, i) => <li key={i}><span className="muted mono">{e.ts.slice(11, 19)}</span> <b>{short(e.service)}</b> {e.message}</li>)}
                 </ul>
               </div>
             )}
@@ -221,7 +221,7 @@ function ErrorDetail({ code, onBack, onOpen, onChange }) {
               {x.code.slice(0, 3).map((c) => (
                 <div key={`${c.path}:${c.line}`} className="frame">
                   <button className="link-btn" onClick={() => onOpen({ repo: c.repo, path: c.path, line: c.line })}>
-                    {c.repo}/{c.path}:{c.line} {c.func && <span className="muted">· {c.func}</span>} →
+                    {short(c.repo)}/{c.path}:{c.line} {c.func && <span className="muted">· {c.func}</span>} →
                   </button>
                   <pre>{c.snippet.map((l) => (
                     <div key={l.n} className={l.n === c.line ? 'hot' : ''}><span className="ln">{l.n}</span>{l.text}</div>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api, short } from '../api'
 import Markdown from '../components/Markdown'
 
 const MODES = [
@@ -73,7 +73,7 @@ export default function SearchPage({ onOpen, llm, pending }) {
         <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder={current.hint} />
         <select value={repo} onChange={(e) => setRepo(e.target.value)} aria-label="Repository filter">
           <option value="">All repos</option>
-          {repos.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
+          {repos.map((r) => <option key={r.name} value={r.name}>{short(r.name)}</option>)}
         </select>
         <button className="primary" disabled={busy}>{busy ? (mode === 'ask' ? 'Thinking…' : 'Searching…') : mode === 'ask' ? 'Ask' : 'Search'}</button>
       </form>
@@ -109,7 +109,7 @@ export default function SearchPage({ onOpen, llm, pending }) {
           <div className="card list">
             {res.results.map((r, i) => (
               <button key={i} className="row" onClick={() => onOpen({ repo: r.repo, path: r.path, line: r.line })}>
-                <span className="loc"><b>{r.repo}</b> {r.path}:{r.line}</span>
+                <span className="loc"><b>{short(r.repo)}</b> {r.path}:{r.line}</span>
                 <code className="snip">{r.text}</code>
               </button>
             ))}
@@ -127,7 +127,7 @@ function Results({ items, onOpen, compact }) {
       {items.map((r, i) => (
         <button key={i} className="result card" onClick={() => onOpen({ repo: r.repo, path: r.path, line: r.lines[0], end: r.lines[1] })}>
           <div className="rhead">
-            <span className="loc"><b>{r.repo}</b> · {r.path} : {r.lines[0]}–{r.lines[1]}</span>
+            <span className="loc"><b>{short(r.repo)}</b> · {r.path} : {r.lines[0]}–{r.lines[1]}</span>
             <span className="score" title="relevance">{r.score.toFixed(2)}</span>
           </div>
           <div className="sym"><span className="kind">{r.kind}</span> {r.symbol} <span className="muted">· {r.language}</span></div>

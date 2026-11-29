@@ -39,10 +39,13 @@ def _public(p: dict) -> dict:
     return {k: p[k] for k in ("name", "platform", "key_hint", "created_by", "created_at", "last_event_at", "events")}
 
 
-def create(name: str, platform: str, created_by: str) -> tuple[dict, str]:
+def create(name: str, platform: str, created_by: str, scope: str | None = None) -> tuple[dict, str]:
+    """scope "@slug": a workspace's project, stored (and its logs filed) as "@slug/<name>"."""
     name = name.strip().lower()
     if not NAME.match(name):
         raise ValueError("use 2-63 lowercase letters, digits, '.', '-' or '_', starting with a letter or digit")
+    if scope:
+        name = f"{scope}/{name}"
     if platform not in PLATFORMS:
         raise ValueError(f"platform must be one of: {', '.join(PLATFORMS)}")
     key = _new_key()

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api, short } from '../api'
 import Icon from '../components/Icon'
 
 export default function SecretsPage({ onOpen }) {
@@ -18,7 +18,7 @@ export default function SecretsPage({ onOpen }) {
         {data.findings.map((f, i) => (
           <button key={i} className="row" onClick={() => onOpen({ repo: f.repo, path: f.path, line: f.line })}>
             <span className={`sev ${f.severity.toLowerCase()}`}>{f.severity}</span>
-            <span className="loc"><b>{f.repo}</b> {f.path}:{f.line}</span>
+            <span className="loc"><b>{short(f.repo)}</b> {f.path}:{f.line}</span>
             <span className="muted small">{f.rule}</span>
             <code className="snip">{f.preview}</code>
           </button>

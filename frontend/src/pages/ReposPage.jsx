@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api, short } from '../api'
 import Icon from '../components/Icon'
 import GitHubPanel from '../components/GitHubPanel'
 
@@ -39,7 +39,7 @@ export default function ReposPage({ onOpen, stats, onReindex, me, notice }) {
       <div className="repo-grid">
         {repos.map((r) => (
           <button key={r.name} className={`card repo ${sel === r.name ? 'on' : ''}`} onClick={() => setSel(sel === r.name ? null : r.name)}>
-            <div className="rhead"><b>{r.name}</b><span className={`kindtag ${r.kind}`}>{r.kind}</span></div>
+            <div className="rhead"><b>{short(r.name)}</b><span className={`kindtag ${r.kind}`}>{r.kind}</span></div>
             <div className="muted small">{r.files} files · {r.chunks} chunks · indexed {r.indexed_at?.slice(0, 16).replace('T', ' ')}</div>
             <div className="langs">
               {Object.entries(r.languages).slice(0, 5).map(([l, n]) => <span key={l} className="chip sm">{l} {n}</span>)}
@@ -50,7 +50,7 @@ export default function ReposPage({ onOpen, stats, onReindex, me, notice }) {
       </div>
       {sel && (
         <div className="card list">
-          <h3 className="pad">{sel}</h3>
+          <h3 className="pad">{short(sel)}</h3>
           {tree.map((f) => (
             <button key={f.path} className="row" onClick={() => onOpen({ repo: sel, path: f.path })}>
               <span className="loc">{f.path}</span>

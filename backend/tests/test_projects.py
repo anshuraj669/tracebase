@@ -123,7 +123,7 @@ def google(api, monkeypatch):
 
 
 def test_google_sign_in_for_invited_members_only(api, google, monkeypatch):
-    assert api.get("/api/auth/config").json() == {"team": True, "google_client_id": CLIENT_ID, "github": False}
+    assert api.get("/api/auth/config").json() == {"team": True, "google_client_id": CLIENT_ID, "github": False, "open_signup": False}
     # not invited: refused, with what to do
     r = api.post("/api/auth/google", json={"credential": google("stranger@example.com")})
     assert r.status_code == 403 and "invite" in r.json()["detail"]

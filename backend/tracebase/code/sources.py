@@ -150,18 +150,26 @@ def _is_project(d: Path) -> bool:
 GITHUB_PREFIX = "github/"  # connected GitHub repos: DATA_DIR/github/<owner>/<repo>, named github/<owner>/<repo>
 
 
-def _github_repos() -> dict[str, Source]:
+def _clones(base: Path, prefix: str) -> dict[str, Source]:
     out: dict[str, Source] = {}
-    base = settings.github_dir
-    if not base.is_dir():
-        return out
-    for owner in sorted(base.iterdir()):
-        if owner.name.startswith(".") or not owner.is_dir():
+    for owner in sorted(base.iterdir()) if base.is_dir() else []:
+        if owner.name.startswith((".", "@")) or not owner.is_dir():
             continue
         for r in sorted(owner.iterdir()):
             if not r.name.startswith(".") and (r / ".git").exists():  # .<name>.cloning: still being cloned
-                name = f"{GITHUB_PREFIX}{owner.name}/{r.name}"
+                name = f"{prefix}{owner.name}/{r.name}"
                 out[name] = DirSource(name, r)
+    return out
+
+
+def _github_repos() -> dict[str, Source]:
+    """Clones of connected GitHub repos: <github_dir>/owner/repo (the server's, named github/owner/repo) and
+    <github_dir>/@slug/owner/repo (a workspace's, named @slug/owner/repo)."""
+    base = settings.github_dir
+    out = _clones(base, GITHUB_PREFIX)
+    for ws in sorted(base.iterdir()) if base.is_dir() else []:
+        if ws.name.startswith("@") and ws.is_dir():
+            out.update(_clones(ws, ws.name + "/"))
     return out
 
 
@@ -171,7 +179,9 @@ def repo_path(repo: str) -> Path | None:
     if not repo or Path(repo).is_absolute() or ".." in Path(repo).parts:
         return None
     root, rel = settings.repos_dir, repo
-    if repo.startswith(GITHUB_PREFIX) and (settings.github_dir / repo[len(GITHUB_PREFIX):]).exists():
+    if repo.startswith("@"):  # a workspace's repos only ever come from its GitHub clones
+        root = settings.github_dir
+    elif repo.startswith(GITHUB_PREFIX) and (settings.github_dir / repo[len(GITHUB_PREFIX):]).exists():
         root, rel = settings.github_dir, repo[len(GITHUB_PREFIX):]
     p = root / rel
     # compare the *normalised* path, not the resolved one: repos may be symlinks to folders elsewhere on the NAS
@@ -201,7 +211,8 @@ def _discover(root: Path, max_depth: int) -> dict[str, Source]:
         except OSError:
             return
         for e in entries:
-            if e.name.startswith(".") or e.name in SKIP_DIRS:
+            # "@..." names belong to workspaces: a folder in the repos folder must never pose as one
+            if e.name.startswith((".", "@")) or e.name in SKIP_DIRS:
                 continue
             rel = e.relative_to(root).as_posix()
             if e.is_file() and e.suffix.lower() == ".zip":

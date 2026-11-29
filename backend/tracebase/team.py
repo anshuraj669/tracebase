@@ -27,12 +27,19 @@ from .timeutil import iso, now
 @dataclass(frozen=True)
 class User:
     name: str
-    role: str                      # admin | member
+    role: str                      # admin | member (of the scope below)
     patterns: tuple[str, ...] = ("*",)
+    # what this request works on: None = the server's own repos and logs (the repos folder, its log files, server
+    # members); "@slug" = one workspace (see workspaces.py), whose repos and services are all named "@slug/..."
+    scope: str | None = None
 
     @property
     def is_admin(self) -> bool:
         return self.role == "admin"
+
+    @property
+    def is_server_admin(self) -> bool:
+        return self.scope is None and self.role == "admin"
 
 
 LOCAL = User("local", "admin")
@@ -58,24 +65,46 @@ def _matches(repo: str, patterns: tuple[str, ...]) -> bool:
                for p in patterns)
 
 
+def _in_scope(name: str | None, u: User) -> str | None:
+    """The name relative to the user's scope, or None when it belongs to another scope. Workspaces never see the
+    server's data or each other's, and the server's views never include a workspace ("@..." names)."""
+    if not name:
+        return None
+    if u.scope:
+        return name[len(u.scope) + 1:] if name.startswith(u.scope + "/") else None
+    return None if name.startswith("@") else name
+
+
+def _unrestricted(u: User) -> bool:
+    return u.is_admin or "*" in u.patterns
+
+
+def _visible(name: str | None, u: User) -> bool:
+    rel = _in_scope(name, u)
+    return rel is not None and (_unrestricted(u) or _matches(rel, u.patterns))
+
+
 def can(repo: str) -> bool:
-    u = current()
-    return u.is_admin or "*" in u.patterns or _matches(repo, u.patterns)
+    return _visible(repo, current())
 
 
 def allowed_repos() -> list[str] | None:
-    """Repo names the current user may see, or None for all of them."""
+    """Repo names the current user may see, or None for all of the server's (never a workspace's)."""
     u = current()
-    if u.is_admin or "*" in u.patterns:
+    if u.scope is None and _unrestricted(u):
         return None
-    return [r["name"] for r in rows("SELECT name FROM repos") if _matches(r["name"], u.patterns)]
+    return [r["name"] for r in rows("SELECT name FROM repos") if _visible(r["name"], u)]
+
+
+def _not_workspace(column: str) -> str:
+    return f" AND ({column} IS NULL OR substr({column}, 1, 1) <> '@')"
 
 
 def sql_filter(column: str = "repo") -> tuple[str, list]:
-    """(' AND column IN (...)', params) restricting a query to the current user's repos ('' when unrestricted)."""
+    """(' AND column IN (...)', params) restricting a query to the current user's repos."""
     names = allowed_repos()
     if names is None:
-        return "", []
+        return _not_workspace(column), []
     if not names:
         return " AND 1=0", []
     return f" AND {column} IN ({','.join('?' * len(names))})", list(names)
@@ -83,23 +112,22 @@ def sql_filter(column: str = "repo") -> tuple[str, list]:
 
 # Log Detective: a member's patterns cover log services too ("shop-api" = the shop-api repo AND its logs)
 def can_service(service: str | None) -> bool:
-    u = current()
-    return u.is_admin or "*" in u.patterns or bool(service and _matches(service, u.patterns))
+    return _visible(service, current())
 
 
 def allowed_services() -> list[str] | None:
     u = current()
-    if u.is_admin or "*" in u.patterns:
+    if u.scope is None and _unrestricted(u):
         return None
     names = {r["service"] for r in rows("SELECT DISTINCT service FROM log_events")} | \
             {r["service"] for r in rows("SELECT DISTINCT service FROM error_groups")}
-    return sorted(s for s in names if s and _matches(s, u.patterns))
+    return sorted(s for s in names if _visible(s, u))
 
 
 def service_filter(column: str = "service") -> tuple[str, list]:
     names = allowed_services()
     if names is None:
-        return "", []
+        return _not_workspace(column), []
     if not names:
         return " AND 1=0", []
     return f" AND {column} IN ({','.join('?' * len(names))})", list(names)
@@ -198,6 +226,14 @@ def from_token(token: str) -> User | None:
     return User(r["name"], r["role"], tuple(json.loads(r["repos"] or '["*"]')))
 
 
+def from_token_user(name: str) -> User | None:
+    """A user's own (server-level) identity, whatever workspace the request is for."""
+    if name == "admin" and settings.admin_token:
+        return User("admin", "admin")
+    r = row("SELECT name, role, repos FROM users WHERE name=?", (name,))
+    return User(r["name"], r["role"], tuple(json.loads(r["repos"] or '["*"]'))) if r else None
+
+
 # ------------------------------------------------------------------ sign-in sessions (Continue with Google)
 SESSION_PREFIX = "tbs_"
 SESSION_DAYS = 30
@@ -225,14 +261,19 @@ def end_session(token: str) -> None:
         c.execute("DELETE FROM sessions WHERE token_hash=?", (_hash(token),))
 
 
-def user_for_email(email: str) -> dict | None:
-    """The member invited with this email. An address in TRACEBASE_ADMIN_EMAILS becomes an admin on first sign-in;
-    anyone else must be invited first (Tracebase holds private code and logs: no open sign-up)."""
+def user_for_email(email: str, display: str | None = None) -> dict | None:
+    """The account with this (verified) email. An address in TRACEBASE_ADMIN_EMAILS becomes a server admin on first
+    sign-in. Anyone else gets an account when a workspace invited them, or, with TRACEBASE_OPEN_SIGNUP, when they
+    sign up (their own personal workspace, and no access to the server's data). Otherwise None."""
+    from . import workspaces
     email = email.strip().lower()
     u = row("SELECT name, role FROM users WHERE lower(email)=?", (email,))
     if u:
+        workspaces.accept_invites(u["name"], email)
         return u
     if email not in _admin_emails():
+        if settings.open_signup or workspaces.invited(email):
+            return workspaces.sign_up(email, display)
         return None
     base = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in email.split("@")[0])[:40] or "admin"
     name, n = base, 1
@@ -270,6 +311,7 @@ OPEN = ("/api/health", "/api/flags/webhook",  # the webhook checks its own signa
         "/api/auth/config", "/api/auth/google",  # sign-in itself
         "/api/auth/github/start", "/api/auth/github/callback", "/api/auth/github/exchange")
 INGEST = "/api/logs/ingest"
+ANY_SCOPE = ("/api/team/me", "/api/workspaces")  # answer even when the browser asks for a workspace it lost
 PROJECT_HEADER = "x-tracebase-key"  # same as a Bearer project key (handy for log shippers)
 
 
@@ -286,7 +328,9 @@ async def authenticate(request: Request) -> None:
             raise HTTPException(401 if path == INGEST else 403,
                                 "unknown project key" if path == INGEST else "a project key can only send logs")
         request.state.project = p["name"]
-        set_current(User(f"project:{p['name']}", "member", (p["name"],)))
+        scope = p["name"].split("/")[0] if p["name"].startswith("@") else None
+        rel = p["name"][len(scope) + 1:] if scope else p["name"]
+        set_current(User(f"project:{p['name']}", "member", (rel,), scope))
         return
     if not enabled():
         set_current(LOCAL)
@@ -298,12 +342,39 @@ async def authenticate(request: Request) -> None:
     if not user:
         raise HTTPException(401, "Tracebase is in team mode: send `Authorization: Bearer <token>` "
                                  "(run `tracebase login <token>`)")
-    set_current(user)
+    from . import workspaces
+    wanted = request.headers.get(workspaces.HEADER, "")
+    try:
+        set_current(workspaces.scoped(user, wanted))
+    except HTTPException:
+        if path not in ANY_SCOPE:
+            raise
+        set_current(workspaces.scoped(user, ""))  # e.g. removed from that workspace: say who they are, and where
 
 
 def require_admin() -> None:
+    """An admin of the current scope (the server, or the workspace the request is for)."""
     if not current().is_admin:
         raise HTTPException(403, "admin only")
+
+
+def require_server_admin() -> None:
+    """Server-wide settings and data (members of the server, Flagsmith, privacy tools, log files)."""
+    if not current().is_server_admin:
+        raise HTTPException(403, "server admins only")
+
+
+def qualify(name: str) -> str:
+    """A short name typed in a workspace ("shop-api") as stored ("@acme/shop-api")."""
+    u = current()
+    if not u.scope or name.startswith("@"):  # another workspace's name stays as is (and is then refused)
+        return name
+    return f"{u.scope}/{name}"
+
+
+def short(name: str) -> str:
+    u = current()
+    return name[len(u.scope) + 1:] if u.scope and name.startswith(u.scope + "/") else name
 
 
 def require_repo(repo: str | None) -> None:

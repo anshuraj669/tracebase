@@ -112,6 +112,9 @@ def ingest_payload(payload: dict | str, service: str | None = None, force_servic
     if force_service:  # a project key: everything it sends is that project's, whatever the lines say
         for e in events:
             e.service = force_service
+    if team.current().scope and not force_service:  # in a workspace, "shop-api" means this workspace's shop-api
+        for e in events:
+            e.service = team.qualify(e.service)
     denied = sorted({e.service for e in events if not team.can_service(e.service)})
     if denied:
         raise PermissionError("not allowed to send logs for: " + ", ".join(denied))

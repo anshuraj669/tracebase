@@ -35,6 +35,17 @@ what is stored. The container runs as a non-root user and keeps `/data` private 
 
 ---
 
+## Accounts: just you, or your whole team
+
+- **Individual developers** sign up with Google or GitHub and get a private **personal workspace**: connect their
+  repositories and apps, and nobody else sees them.
+- **Teams and companies** create an **organization** from the workspace menu. Its admins invite developers by
+  email, as admins or as members who only see the projects and repositories they're given (`web`, `acme/*`).
+  Invited people join as soon as they sign in with that email.
+- Every workspace is isolated: its repos, projects, logs and errors are never visible to another workspace, nor to
+  the server's own views. One person can belong to several and switch from the menu at the top left.
+- Self-hosting for one team only? Set `OPEN_SIGNUP=0`: then only invited emails get in.
+
 ## Connect your apps
 
 **Your code, from GitHub:** on **Repositories**, an admin clicks **Connect GitHub**, picks repositories (private

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api } from '../api'
+import { api, short } from '../api'
 import Markdown from './Markdown'
 import Icon from './Icon'
 
@@ -55,7 +55,7 @@ export default function CodeViewer({ loc, onClose, llm }) {
     <aside className="viewer">
       <div className="vhead">
         <div className="vpath">
-          <span className="repo">{loc.repo}</span>
+          <span className="repo">{short(loc.repo)}</span>
           <span className="path">{loc.path}</span>
           {file && <span className="muted"> · {file.language || 'text'} · {file.total_lines} lines</span>}
         </div>
