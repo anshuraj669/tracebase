@@ -25,8 +25,11 @@ const SOON = [
   { label: 'Backups', icon: 'backup' },
 ]
 
+// #page/sub?key=value: GitHub sends people back with what the page needs after the "?"
+const hashQuery = () => Object.fromEntries(new URLSearchParams(location.hash.split('?')[1] || ''))
+
 function useHash() {
-  const get = () => location.hash.slice(1) || 'dashboard'
+  const get = () => location.hash.slice(1).split('?')[0] || 'dashboard'
   const [hash, setHash] = useState(get)
   useEffect(() => {
     const on = () => setHash(get())
@@ -50,6 +53,8 @@ export default function App() {
     addEventListener('tracebase:signin', on)
     return () => removeEventListener('tracebase:signin', on)
   }, [])
+  const [notice] = useState(hashQuery) // e.g. #repos?github=connected, read once
+  useEffect(() => { if (location.hash.includes('?')) history.replaceState(null, '', location.hash.split('?')[0]) }, [])
   const [authCfg, setAuthCfg] = useState(null)
   useEffect(() => { if (health?.team) api.me().then(setMe).catch(() => {}) }, [health?.team])
   useEffect(() => { api.authConfig().then(setAuthCfg).catch(() => {}) }, [])
@@ -71,7 +76,7 @@ export default function App() {
   const page = NAV.find((n) => n.id === tabId) || NAV[0]
   const llmOk = health?.llm?.available
 
-  if (signin) return <SignIn />
+  if (signin || tab === 'signin') return <SignIn notice={notice} />
 
   return (
     <div className="shell">
@@ -122,7 +127,7 @@ export default function App() {
           <section className="page">
             {page.id === 'dashboard' && <DashboardPage stats={stats} onOpen={setOpen} onAsk={ask} />}
             {page.id === 'search' && <SearchPage onOpen={setOpen} llm={llmOk} pending={pending} />}
-            {page.id === 'repos' && <ReposPage onOpen={setOpen} stats={stats} onReindex={refresh} />}
+            {page.id === 'repos' && <ReposPage onOpen={setOpen} stats={stats} onReindex={refresh} me={me} notice={tabId === 'repos' ? notice : null} />}
             {page.id === 'logs' && <LogsPage onOpen={setOpen} stats={stats} selected={sub} />}
             {page.id === 'secrets' && <SecretsPage onOpen={setOpen} />}
             {page.id === 'data' && <DataPage />}
@@ -136,14 +141,29 @@ export default function App() {
   )
 }
 
-function SignIn() {
+function SignIn({ notice }) {
   const [token, setToken] = useState('')
-  const [err, setErr] = useState(null)
+  const [err, setErr] = useState(notice?.error || null)
   const [busy, setBusy] = useState(false)
   const [cfg, setCfg] = useState(null)
   const [showToken, setShowToken] = useState(false)
   useEffect(() => { api.authConfig().then(setCfg).catch(() => setCfg({})) }, [])
-  const done = (t) => { auth.set(t); location.hash = location.hash || 'dashboard'; location.reload() }
+  const done = (t) => {
+    auth.set(t)
+    if (location.hash.startsWith('#signin')) history.replaceState(null, '', '#dashboard')
+    location.reload()
+  }
+  // back from GitHub with a one-time code: swap it for this browser's sign-in token
+  const [ghBusy, setGhBusy] = useState(!!notice?.code)
+  useEffect(() => {
+    if (!notice?.code) return
+    api.githubExchange(notice.code).then((r) => done(r.token)).catch((e) => { setErr(e.message); setGhBusy(false) })
+  }, [])
+  const github = async () => {
+    setGhBusy(true)
+    setErr(null)
+    try { location.href = (await api.githubStart()).url } catch (e) { setErr(e.message); setGhBusy(false) }
+  }
   const submit = async (e) => {
     e.preventDefault()
     setBusy(true)
@@ -157,22 +177,28 @@ function SignIn() {
     }
   }
   const google = cfg?.google_client_id
+  const sso = google || cfg?.github
   return (
     <div className="signin">
       <div className="card signin-card">
         <div className="side-brand"><Logo /> <span>Tracebase</span></div>
         <h2>Sign in to your team's Tracebase</h2>
-        {google && (
+        {sso && (
           <>
-            <p className="muted">Use the Google account your admin invited.</p>
-            <GoogleButton clientId={google} onToken={done} onError={setErr} />
+            <p className="muted">Use the {google && cfg?.github ? 'Google or GitHub account' : google ? 'Google account' : 'GitHub account'} with the email your admin invited.</p>
+            {google && <GoogleButton clientId={google} onToken={done} onError={setErr} />}
+            {cfg?.github && (
+              <button type="button" className="gh-btn wide" onClick={github} disabled={ghBusy}>
+                <Icon name="github" /> {ghBusy ? 'Signing in with GitHub…' : 'Continue with GitHub'}
+              </button>
+            )}
             {!showToken && <button type="button" className="link-btn" onClick={() => setShowToken(true)}>Use an access token instead</button>}
           </>
         )}
-        {(!google || showToken) && (
+        {(!sso || showToken) && (
           <form className="signin-form" onSubmit={submit}>
-            <p className="muted">{google ? 'Or p' : 'P'}aste the token your admin gave you (it starts with <code>tb_</code>). It stays in this browser.</p>
-            <input autoFocus={!google} type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="tb_…" aria-label="Access token" />
+            <p className="muted">{sso ? 'Or p' : 'P'}aste the token your admin gave you (it starts with <code>tb_</code>). It stays in this browser.</p>
+            <input autoFocus={!sso} type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="tb_…" aria-label="Access token" />
             <button className="primary btn" disabled={busy || !token.trim()}>{busy ? 'Checking…' : 'Sign in'}</button>
           </form>
         )}

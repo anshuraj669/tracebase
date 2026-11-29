@@ -13,11 +13,11 @@ from typing import Any
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, alerts, google_auth, privacy, projects, scheduler, team
+from . import __version__, alerts, github, google_auth, privacy, projects, scheduler, team
 from .reuse.bundle import bundle as make_bundle
 from .reuse.retrieve import find_examples
 from .reuse.stack import PRIMARY, detect as detect_stack
@@ -496,7 +496,8 @@ class GoogleReq(BaseModel):
 
 @app.get("/api/auth/config")
 def auth_config() -> dict:
-    return {"team": team.enabled(), "google_client_id": settings.google_client_id if team.google_enabled() else None}
+    return {"team": team.enabled(), "google_client_id": settings.google_client_id if team.google_enabled() else None,
+            "github": github.enabled()}
 
 
 @app.post("/api/auth/google")
@@ -519,6 +520,153 @@ def auth_google(body: GoogleReq) -> dict:
         team._current.reset(tok)
     return {"token": token, "name": u["name"], "role": u["role"], "email": claims["email"],
             "picture": claims.get("picture")}
+
+
+# ---------------------------------------------------------------- Continue with GitHub (OAuth web flow)
+def _github_on() -> None:
+    if not github.enabled():
+        raise HTTPException(404, "GitHub isn't turned on for this Tracebase (set TRACEBASE_GITHUB_CLIENT_ID, "
+                                 "TRACEBASE_GITHUB_CLIENT_SECRET and TRACEBASE_PUBLIC_URL)")
+
+
+def _back(fragment: str, **params) -> RedirectResponse:
+    """Back to the app; what the page needs goes in the URL fragment, which browsers never send to a server."""
+    from urllib.parse import urlencode
+    return RedirectResponse(f"/#{fragment}" + (f"?{urlencode(params)}" if params else ""), status_code=303)
+
+
+@app.get("/api/auth/github/start")
+def auth_github_start() -> dict:
+    _github_on()
+    return {"url": github.authorize_url("signin")}
+
+
+@app.get("/api/auth/github/callback", include_in_schema=False)
+def auth_github_callback(code: str = "", state: str = "", error: str = "") -> RedirectResponse:
+    _github_on()
+    st = github.take_state(state)
+    if not st:
+        return _back("signin", error="That GitHub sign-in link expired or was already used. Try again.")
+    where = "repos" if st["purpose"] == "connect" else "signin"
+    if error or not code:
+        return _back(where, error="GitHub sign-in was cancelled.")
+    try:
+        grant = github.exchange_code(code)
+        prof = github.profile(grant["access_token"])
+    except github.GitHubError as e:
+        return _back(where, error=str(e))
+    if st["purpose"] == "connect":
+        if st["user"] != "admin" and not row("SELECT 1 FROM users WHERE name=?", (st["user"],)):
+            return _back("repos", error="Sign in to Tracebase first.")
+        if "repo" not in grant["scope"].split(","):
+            return _back("repos", error="GitHub didn't grant access to repositories. Try again and approve it.")
+        github.save_account(st["user"], prof, grant["access_token"], grant["scope"])
+        tok = team.set_current(team.User(st["user"], "admin"))
+        try:
+            team.log("github_connected", None, login=prof["login"])
+        finally:
+            team._current.reset(tok)
+        return _back("repos", github="connected")
+    u = github.member_for(prof)
+    if not u:
+        return _back("signin", error=f"The GitHub account @{prof['login']} has no verified email that's invited to "
+                                     "this Tracebase. Ask an admin to invite your email (Team page).")
+    token = team.start_session(u["name"], via="github")
+    tok = team.set_current(team.User(u["name"], u["role"]))
+    try:
+        team.log("signed_in", None, via="github", login=prof["login"])
+    finally:
+        team._current.reset(tok)
+    return _back("signin", code=github.issue_code({"token": token, "name": u["name"], "role": u["role"]}))
+
+
+class CodeReq(BaseModel):
+    code: str
+
+
+@app.post("/api/auth/github/exchange")
+def auth_github_exchange(body: CodeReq) -> dict:
+    _github_on()
+    got = github.redeem_code(body.code)
+    if not got:
+        raise HTTPException(401, "That sign-in expired. Try Continue with GitHub again.")
+    return {k: got[k] for k in ("token", "name", "role")}
+
+
+# ---------------------------------------------------------------- connected GitHub repositories
+class GitHubRepoReq(BaseModel):
+    full_name: str
+
+
+@app.get("/api/github")
+def github_status() -> dict:
+    me = team.current()
+    acct = github.account(me.name) if github.enabled() and me.is_admin else None
+    return {"enabled": github.enabled(), "account": acct, "repos": github.connected() if github.enabled() else []}
+
+
+@app.post("/api/github/connect")
+def github_connect() -> dict:
+    _github_on()
+    team.require_admin()
+    return {"url": github.authorize_url("connect", team.current().name)}
+
+
+@app.delete("/api/github/account")
+def github_disconnect() -> dict:
+    _github_on()
+    team.require_admin()
+    github.forget_account(team.current().name)
+    team.log("github_disconnected", None)
+    return {"ok": True}
+
+
+@app.get("/api/github/available")
+def github_available(q: str = "") -> list[dict]:
+    _github_on()
+    team.require_admin()
+    try:
+        return github.available(team.current().name, q)
+    except github.GitHubError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/github/repos")
+def github_add(body: GitHubRepoReq) -> dict:
+    _github_on()
+    team.require_admin()
+    try:
+        r = github.add(body.full_name, team.current().name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileExistsError as e:
+        raise HTTPException(409, str(e))
+    except github.GitHubError as e:
+        raise HTTPException(400, str(e))
+    team.log("github_repo_added", github.PREFIX + body.full_name.strip())
+    return r
+
+
+@app.post("/api/github/repos/{full_name:path}/sync")
+def github_sync(full_name: str) -> dict:
+    _github_on()
+    team.require_admin()
+    if not row("SELECT 1 FROM github_repos WHERE full_name=?", (full_name,)):
+        raise HTTPException(404, f"{full_name} isn't connected")
+    github.background(github.sync, full_name)
+    return {"status": "started"}
+
+
+@app.delete("/api/github/repos/{full_name:path}")
+def github_remove(full_name: str) -> dict:
+    _github_on()
+    team.require_admin()
+    try:
+        res = github.remove(full_name)
+    except KeyError:
+        raise HTTPException(404, f"{full_name} isn't connected")
+    team.log("github_repo_removed", res["repo"])
+    return res
 
 
 @app.delete("/api/auth/session")

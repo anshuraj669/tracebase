@@ -78,10 +78,21 @@ class Settings:
     google_client_id: str = field(default_factory=lambda: _env("GOOGLE_CLIENT_ID", ""))
     # these Google accounts become admins on their first sign-in; everyone else must be invited by email
     admin_emails: str = field(default_factory=lambda: _env("ADMIN_EMAILS", ""))
+    # "Continue with GitHub" and connecting GitHub repos: a GitHub OAuth App (Settings > Developer settings >
+    # OAuth Apps) whose callback URL is <PUBLIC_URL>/api/auth/github/callback. Team mode only.
+    github_client_id: str = field(default_factory=lambda: _env("GITHUB_CLIENT_ID", ""))
+    github_client_secret: str = field(default_factory=lambda: _env("GITHUB_CLIENT_SECRET", ""))
+    # The address people open Tracebase at, e.g. https://tracebase.example.com (for the GitHub callback URL)
+    public_url: str = field(default_factory=lambda: _env("PUBLIC_URL", "").rstrip("/"))
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "tracebase.db"
+
+    @property
+    def github_dir(self) -> Path:
+        """Clones of connected GitHub repos (the repos folder itself is mounted read-only)."""
+        return self.data_dir / "github"
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -147,9 +147,50 @@ def _is_project(d: Path) -> bool:
     return bool(names & PROJECT_MARKERS) or ".git" in names
 
 
+GITHUB_PREFIX = "github/"  # connected GitHub repos: DATA_DIR/github/<owner>/<repo>, named github/<owner>/<repo>
+
+
+def _github_repos() -> dict[str, Source]:
+    out: dict[str, Source] = {}
+    base = settings.github_dir
+    if not base.is_dir():
+        return out
+    for owner in sorted(base.iterdir()):
+        if owner.name.startswith(".") or not owner.is_dir():
+            continue
+        for r in sorted(owner.iterdir()):
+            if not r.name.startswith(".") and (r / ".git").exists():  # .<name>.cloning: still being cloned
+                name = f"{GITHUB_PREFIX}{owner.name}/{r.name}"
+                out[name] = DirSource(name, r)
+    return out
+
+
+def repo_path(repo: str) -> Path | None:
+    """Where a repo lives on disk: the repos folder, or (github/...) the connected GitHub clones. None for a name
+    that tries to climb out of its folder."""
+    if not repo or Path(repo).is_absolute() or ".." in Path(repo).parts:
+        return None
+    root, rel = settings.repos_dir, repo
+    if repo.startswith(GITHUB_PREFIX) and (settings.github_dir / repo[len(GITHUB_PREFIX):]).exists():
+        root, rel = settings.github_dir, repo[len(GITHUB_PREFIX):]
+    p = root / rel
+    # compare the *normalised* path, not the resolved one: repos may be symlinks to folders elsewhere on the NAS
+    if not os.path.normpath(p).startswith(os.path.normpath(root) + os.sep):
+        return None
+    return p
+
+
 def discover(root: Path | None = None, max_depth: int = 3) -> dict[str, Source]:
-    """Find repos under the repos dir. Name = path relative to root (e.g. 'freelance/clinic-app')."""
-    root = root or settings.repos_dir
+    """Find repos under the repos dir. Name = path relative to root (e.g. 'freelance/clinic-app').
+    Connected GitHub repos are added as github/<owner>/<repo>."""
+    if root is None:
+        found = _discover(settings.repos_dir, max_depth)
+        found.update(_github_repos())
+        return found
+    return _discover(root, max_depth)
+
+
+def _discover(root: Path, max_depth: int) -> dict[str, Source]:
     found: dict[str, Source] = {}
     if not root.exists():
         return found
@@ -183,17 +224,12 @@ def discover(root: Path | None = None, max_depth: int = 3) -> dict[str, Source]:
 
 
 def get_source(repo: str) -> Source | None:
-    root = settings.repos_dir
-    # Block "../" traversal but allow repos that are symlinks (e.g. links to folders elsewhere on the NAS):
-    # compare the *normalised* path, not the fully resolved one.
-    if not repo or Path(repo).is_absolute() or ".." in Path(repo).parts:
+    p = repo_path(repo)  # blocks "../" traversal
+    if p is None:
         return None
     from ..privacy import is_excluded_repo
     from ..team import can
     if not can(repo) or is_excluded_repo(repo):  # team mode: outside this member's repos / forgotten repo
-        return None
-    p = root / repo
-    if not os.path.normpath(p).startswith(os.path.normpath(root) + os.sep):
         return None
     if p.is_file() and p.suffix.lower() == ".zip":
         return ZipSource(repo, p)

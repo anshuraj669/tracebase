@@ -1,0 +1,345 @@
+"""Continue with GitHub, and connecting GitHub repositories.
+
+Sign-in: the OAuth web flow of a GitHub OAuth App. GitHub sends the browser back to /api/auth/github/callback with a
+code; the server swaps it for an access token (with the client secret, which never leaves the server), reads the
+account's verified emails, and signs in the member invited with one of them (same rule as Google: invite-only, plus
+TRACEBASE_ADMIN_EMAILS). The sign-in token reaches the page through a one-time code in the URL fragment.
+
+Repositories: an admin connects their GitHub account (scope `repo`, so private repos work too), picks repos, and
+Tracebase clones each one into DATA_DIR/github/<owner>/<repo>. They're indexed like any repo, named
+"github/<owner>/<repo>" (member access patterns like "github/acme/*" work), and pulled again every 15 minutes.
+The token is only used by git through an HTTP header in the environment: it is never written into .git/config.
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlencode
+
+import httpx
+
+from . import team
+from .config import settings
+from .db import row, rows, tx
+from .timeutil import iso, now
+
+log = logging.getLogger(__name__)
+
+WEB = "https://github.com"
+API = "https://api.github.com"
+GIT_BASE = "https://github.com"       # where repos are cloned from (tests point it at local repos)
+PREFIX = "github/"                    # connected repos are named github/<owner>/<repo>
+FULL_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+SIGNIN_SCOPE = "read:user user:email"
+REPO_SCOPE = "read:user user:email repo"
+STATE_TTL = 600     # seconds to finish signing in on github.com
+CODE_TTL = 120      # seconds for the page to redeem its one-time code
+SYNC_MINUTES = 15
+
+
+class GitHubError(Exception):
+    pass
+
+
+def enabled() -> bool:
+    return team.enabled() and bool(settings.github_client_id and settings.github_client_secret
+                                   and settings.public_url)
+
+
+def callback_url() -> str:
+    return settings.public_url.rstrip("/") + "/api/auth/github/callback"
+
+
+# ------------------------------------------------------------------ OAuth
+_states: dict[str, dict] = {}
+_codes: dict[str, dict] = {}
+_lock = threading.Lock()
+
+
+def _put(store: dict, value: dict, ttl: int) -> str:
+    key = secrets.token_urlsafe(24)
+    t = time.time()
+    with _lock:
+        for k in [k for k, v in store.items() if v["exp"] < t]:
+            del store[k]
+        store[key] = {**value, "exp": t + ttl}
+    return key
+
+
+def _take(store: dict, key: str) -> dict | None:
+    with _lock:
+        v = store.pop(key or "", None)
+    return v if v and v["exp"] >= time.time() else None
+
+
+def authorize_url(purpose: str, user: str | None = None) -> str:
+    """purpose "signin" (who you are) or "connect" (read your repos too)."""
+    state = _put(_states, {"purpose": purpose, "user": user}, STATE_TTL)
+    q = {"client_id": settings.github_client_id, "redirect_uri": callback_url(), "state": state,
+         "scope": REPO_SCOPE if purpose == "connect" else SIGNIN_SCOPE, "allow_signup": "false"}
+    return f"{WEB}/login/oauth/authorize?{urlencode(q)}"
+
+
+def take_state(state: str) -> dict | None:
+    return _take(_states, state)
+
+
+def issue_code(payload: dict) -> str:
+    return _put(_codes, payload, CODE_TTL)
+
+
+def redeem_code(code: str) -> dict | None:
+    return _take(_codes, code)
+
+
+def _http(method: str, url: str, token: str | None = None, **kw) -> httpx.Response:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "Tracebase",
+               "X-GitHub-Api-Version": "2022-11-28", **kw.pop("headers", {})}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        with httpx.Client(timeout=20) as c:
+            return c.request(method, url, headers=headers, **kw)
+    except httpx.HTTPError as e:
+        raise GitHubError(f"couldn't reach GitHub: {e.__class__.__name__}") from e
+
+
+def exchange_code(code: str) -> dict:
+    """The access token for a callback's code: {"access_token", "scope"}."""
+    r = _http("POST", f"{WEB}/login/oauth/access_token", headers={"Accept": "application/json"},
+              data={"client_id": settings.github_client_id, "client_secret": settings.github_client_secret,
+                    "code": code, "redirect_uri": callback_url()})
+    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    if not data.get("access_token"):
+        raise GitHubError(data.get("error_description") or "GitHub didn't accept the sign-in. Try again.")
+    return {"access_token": data["access_token"], "scope": data.get("scope", "")}
+
+
+def api(path: str, token: str, params: dict | None = None):
+    r = _http("GET", API + path, token, params=params)
+    if r.status_code == 401:
+        raise GitHubError("GitHub no longer accepts Tracebase's access: connect GitHub again")
+    if r.status_code in (403, 404):
+        raise GitHubError("not found on GitHub, or this GitHub account can't see it")
+    if r.status_code >= 400:
+        raise GitHubError(f"GitHub answered {r.status_code}")
+    return r.json()
+
+
+def profile(token: str) -> dict:
+    """login, id and the verified emails (primary first)."""
+    u = api("/user", token)
+    emails = api("/user/emails", token)
+    verified = sorted((e for e in emails if e.get("verified")), key=lambda e: not e.get("primary"))
+    return {"login": u["login"], "id": u["id"], "name": u.get("name") or u["login"],
+            "emails": [e["email"].lower() for e in verified]}
+
+
+def member_for(prof: dict) -> dict | None:
+    for email in prof["emails"]:
+        if email.endswith("@users.noreply.github.com"):
+            continue
+        u = team.user_for_email(email)
+        if u:
+            return {**u, "email": email}
+    return None
+
+
+# ------------------------------------------------------------------ the admin's GitHub account
+def save_account(user: str, prof: dict, token: str, scope: str) -> None:
+    with tx() as c:
+        c.execute("INSERT INTO github_accounts(user_name, login, gh_id, token, scope, connected_at)"
+                  " VALUES(?,?,?,?,?,?) ON CONFLICT(user_name) DO UPDATE SET login=excluded.login,"
+                  " gh_id=excluded.gh_id, token=excluded.token, scope=excluded.scope,"
+                  " connected_at=excluded.connected_at", (user, prof["login"], prof["id"], token, scope, iso(now())))
+
+
+def account(user: str) -> dict | None:
+    return row("SELECT login, scope, connected_at FROM github_accounts WHERE user_name=?", (user,))
+
+
+def _token(user: str) -> str:
+    a = row("SELECT token FROM github_accounts WHERE user_name=?", (user,))
+    if not a:
+        raise GitHubError("connect your GitHub account first")
+    return a["token"]
+
+
+def forget_account(user: str) -> None:
+    """Forget the token here, and ask GitHub to revoke it (best effort)."""
+    a = row("SELECT token FROM github_accounts WHERE user_name=?", (user,))
+    with tx() as c:
+        c.execute("DELETE FROM github_accounts WHERE user_name=?", (user,))
+    if a:
+        try:
+            _http("DELETE", f"{API}/applications/{settings.github_client_id}/token",
+                  auth=(settings.github_client_id, settings.github_client_secret),
+                  json={"access_token": a["token"]})
+        except GitHubError:
+            pass
+
+
+# ------------------------------------------------------------------ repositories
+def repo_dir(full_name: str) -> Path:
+    return settings.github_dir / full_name
+
+
+def available(user: str, q: str = "") -> list[dict]:
+    """The repos this GitHub account can read (most recently pushed first)."""
+    token = _token(user)
+    have = {r["full_name"] for r in rows("SELECT full_name FROM github_repos")}
+    out: list[dict] = []
+    for page in (1, 2, 3):
+        batch = api("/user/repos", token, {"per_page": 100, "page": page, "sort": "pushed",
+                                          "affiliation": "owner,collaborator,organization_member"})
+        out += [{"full_name": r["full_name"], "private": r["private"], "description": r.get("description") or "",
+                 "language": r.get("language"), "pushed_at": r.get("pushed_at"), "html_url": r["html_url"],
+                 "connected": r["full_name"] in have} for r in batch]
+        if len(batch) < 100:
+            break
+    q = q.strip().lower()
+    return [r for r in out if q in r["full_name"].lower()] if q else out
+
+
+def connected() -> list[dict]:
+    out = rows("SELECT full_name, default_branch, private, html_url, added_by, added_at, status, last_sync_at,"
+               " last_error, head FROM github_repos ORDER BY full_name")
+    for r in out:
+        r["name"] = PREFIX + r["full_name"]
+        r["private"] = bool(r["private"])
+    return [r for r in out if team.can(r["name"])]
+
+
+def add(full_name: str, user: str) -> dict:
+    full_name = full_name.strip().strip("/")
+    if full_name.startswith(WEB + "/"):
+        full_name = full_name[len(WEB) + 1:].removesuffix(".git")
+    if not FULL_NAME.match(full_name):
+        raise ValueError("use the owner/repo form, e.g. acme/shop-api")
+    info = api(f"/repos/{full_name}", _token(user))
+    full_name = info["full_name"]
+    if row("SELECT 1 FROM github_repos WHERE lower(full_name)=lower(?)", (full_name,)):
+        raise FileExistsError(f"{full_name} is already connected")
+    with tx() as c:
+        c.execute("INSERT INTO github_repos(full_name, default_branch, private, html_url, added_by, added_at, status)"
+                  " VALUES(?,?,?,?,?,?,'cloning')", (full_name, info.get("default_branch") or "main",
+                                                     int(bool(info.get("private"))), info.get("html_url"), user,
+                                                     iso(now())))
+    try:  # connecting it again after "Forget this repo" on the Data page
+        from .privacy import restore_repo
+        restore_repo(PREFIX + full_name)
+    except KeyError:
+        pass
+    background(sync, full_name)
+    return next(r for r in connected() if r["full_name"] == full_name) if team.can(PREFIX + full_name) else {}
+
+
+def _git_env(token: str) -> dict:
+    """git authenticates with this header; nothing about the token is stored in the clone."""
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{GIT_BASE}/.extraheader", "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
+
+
+def _git(args: list[str], token: str, cwd: Path | None = None, timeout: int = 900) -> str:
+    r = subprocess.run(["git", *args], cwd=cwd, env=_git_env(token), capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        msg = (r.stderr.strip().splitlines() or [f"git {args[0]} failed"])[-1]
+        raise GitHubError(msg.replace(token, "***")[:300])
+    return r.stdout
+
+
+_syncing: set[str] = set()
+
+
+def background(fn, *args) -> None:
+    threading.Thread(target=fn, args=args, daemon=True, name=f"github:{fn.__name__}").start()
+
+
+def sync(full_name: str) -> dict:
+    """Clone (first time) or pull the default branch, then index it."""
+    r = row("SELECT full_name, default_branch, added_by FROM github_repos WHERE full_name=?", (full_name,))
+    if not r:
+        return {"error": "not connected"}
+    with _lock:
+        if full_name in _syncing:
+            return {"status": "already syncing"}
+        _syncing.add(full_name)
+    dest = repo_dir(full_name)
+    try:
+        token = _token(r["added_by"])
+        branch = r["default_branch"]
+        if (dest / ".git").exists():
+            _git(["fetch", "--prune", "origin", branch], token, dest)
+            _git(["reset", "--hard", "FETCH_HEAD"], token, dest)
+            _git(["clean", "-fdq"], token, dest)
+        else:
+            tmp = dest.parent / f".{dest.name}.cloning"
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            _git(["clone", "--quiet", "--single-branch", "--branch", branch, "--",
+                  f"{GIT_BASE}/{full_name}.git", str(tmp)], token)
+            shutil.rmtree(dest, ignore_errors=True)
+            tmp.rename(dest)
+        head = _git(["rev-parse", "--short", "HEAD"], token, dest).strip()
+        _index(full_name)
+        _set(full_name, status="ready", last_error=None, last_sync_at=iso(now()), head=head)
+        return {"status": "ready", "head": head}
+    except (GitHubError, OSError, subprocess.TimeoutExpired) as e:
+        log.warning("github sync %s failed: %s", full_name, e)
+        _set(full_name, status="error", last_error=str(e)[:300])
+        return {"status": "error", "error": str(e)}
+    finally:
+        with _lock:
+            _syncing.discard(full_name)
+
+
+def _index(full_name: str) -> None:
+    from .code import indexer
+    from .code.sources import DirSource
+    name = PREFIX + full_name
+    with indexer.lock():
+        indexer.index_repo(name, DirSource(name, repo_dir(full_name)))
+
+
+def _set(full_name: str, **cols) -> None:
+    with tx() as c:
+        c.execute(f"UPDATE github_repos SET {', '.join(f'{k}=?' for k in cols)} WHERE full_name=?",
+                  (*cols.values(), full_name))
+
+
+def sync_all() -> None:
+    for r in rows("SELECT full_name FROM github_repos"):
+        sync(r["full_name"])
+
+
+def remove(full_name: str) -> dict:
+    """Disconnect: delete the clone and its index (errors and logs stay)."""
+    from .code import indexer
+    from .embeddings import vector_index
+    from .privacy import _delete_repo_rows
+    r = row("SELECT full_name FROM github_repos WHERE lower(full_name)=lower(?)", (full_name,))
+    if not r:
+        raise KeyError(full_name)
+    full_name = r["full_name"]
+    with tx() as c:
+        c.execute("DELETE FROM github_repos WHERE full_name=?", (full_name,))
+    dest = repo_dir(full_name)
+    shutil.rmtree(dest, ignore_errors=True)
+    try:
+        dest.parent.rmdir()  # the owner folder, once empty
+    except OSError:
+        pass
+    with indexer.lock():
+        with tx() as c:
+            n = _delete_repo_rows(c, PREFIX + full_name)
+    vector_index.mark_dirty()
+    return {"repo": PREFIX + full_name, "deleted": n}

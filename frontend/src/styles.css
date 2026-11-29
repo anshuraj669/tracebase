@@ -78,7 +78,7 @@ button.primary { background: var(--brand); color: var(--brand-ink); border: 0; p
 button.primary:hover:not(:disabled) { filter: brightness(1.06); }
 button.primary.btn { height: 40px; }
 button.primary:disabled { opacity: .6; }
-button:not(.primary):not(.ghost):not(.chip):not(.row):not(.card):not(.n):not(.quick-item):not(.mini-row):not([role=tab]) { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 7px 14px; font-weight: 500; }
+button:not(.primary):not(.ghost):not(.chip):not(.row):not(.card):not(.n):not(.quick-item):not(.mini-row):not([role=tab]):not(.gh-btn) { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 7px 14px; font-weight: 500; }
 button:disabled { cursor: default; opacity: .6; }
 button.ghost { background: none; border: 0; color: var(--muted); padding: 6px; border-radius: 8px; display: grid; place-items: center; }
 button.ghost:hover { background: var(--panel-2); color: var(--text); }
@@ -336,3 +336,23 @@ button.danger-link { color: var(--bad); }
 .gbtn { min-height: 44px; display: flex; justify-content: center; }
 .lead + .new-proj, .lead + .invite, .lead + .note-card, .lead + .card { margin-top: 16px; }
 .lead { max-width: 760px; }
+
+/* GitHub: sign-in button and connected repositories */
+.gh-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 18px;
+  border-radius: 999px; border: 1px solid #30363d; background: #24292f; color: #fff; font: inherit; font-weight: 600;
+  cursor: pointer; }
+.gh-btn:hover:not(:disabled) { background: #32383f; }
+.gh-btn:disabled { opacity: .7; cursor: default; }
+.gh-btn.wide { width: 320px; max-width: 100%; justify-self: center; }
+.gh-panel { display: grid; gap: 12px; margin-bottom: 16px; }
+.gh-panel h3 { display: flex; align-items: center; gap: 8px; margin: 0; }
+.gh-connect { display: grid; gap: 12px; justify-items: start; }
+.gh-connect p { margin: 0; }
+.gh-row { display: flex; align-items: center; gap: 10px; }
+.gh-row .err-main { flex: 1; min-width: 0; }
+.gh-picker { display: grid; gap: 10px; }
+.gh-picker input { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel);
+  color: var(--text); font: inherit; }
+.gh-list { max-height: 360px; overflow: auto; }
+.okbox { padding: 9px 12px; border-radius: 10px; background: color-mix(in srgb, var(--brand) 14%, transparent);
+  color: var(--text); }

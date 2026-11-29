@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Runs ON THE SERVER, started by .github/workflows/deploy.yml after the code was copied to ~/tracebase.
 #
-#   printf '%s\n%s\n' "$GOOGLE_CLIENT_ID" "$ADMIN_EMAILS" | sudo bash ~/tracebase/deploy/remote-deploy.sh
+#   printf '%s\n%s\n%s\n%s\n' "$GOOGLE_CLIENT_ID" "$ADMIN_EMAILS" "$GITHUB_CLIENT_ID" "$GITHUB_CLIENT_SECRET" \
+#     | sudo bash ~/tracebase/deploy/remote-deploy.sh
 #
-# The two settings come on stdin (never on the command line, where `ps` would show them). It:
+# The settings come on stdin, one per line, never on the command line (where `ps` would show them); an empty line
+# keeps what the server has. It:
 #   1. backs up the database volume (keeps the last 7 backups)
-#   2. sets GOOGLE_CLIENT_ID / ADMIN_EMAILS in deploy/.env, leaving everything else in it alone
+#   2. sets GOOGLE_CLIENT_ID / ADMIN_EMAILS / GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET in deploy/.env, leaving everything else in it alone
 #      (ADMIN_TOKEN and DB_KEY live only on the server: without DB_KEY the database can't be opened)
 #   3. rebuilds and restarts with setup.sh (same domain, demo instance and Flagsmith as before)
 set -euo pipefail
@@ -20,6 +22,14 @@ say() { printf '\n==> %s\n' "$*"; }
 
 IFS= read -r GOOGLE_CLIENT_ID || true
 IFS= read -r ADMIN_EMAILS || true
+IFS= read -r GITHUB_CLIENT_ID || true
+IFS= read -r GITHUB_CLIENT_SECRET || true
+if [[ -n "$GITHUB_CLIENT_ID" && ! "$GITHUB_CLIENT_ID" =~ ^[A-Za-z0-9._-]{8,64}$ ]]; then
+  echo "GITHUB_CLIENT_ID doesn't look like a GitHub OAuth App client ID" >&2; exit 1
+fi
+if [[ -n "$GITHUB_CLIENT_SECRET" && ! "$GITHUB_CLIENT_SECRET" =~ ^[A-Za-z0-9_]{20,100}$ ]]; then
+  echo "GITHUB_CLIENT_SECRET doesn't look like a GitHub OAuth App client secret" >&2; exit 1
+fi
 if [[ -n "$GOOGLE_CLIENT_ID" && ! "$GOOGLE_CLIENT_ID" =~ ^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$ ]]; then
   echo "GOOGLE_CLIENT_ID doesn't look like a Google OAuth client ID (…apps.googleusercontent.com)" >&2; exit 1
 fi
@@ -52,7 +62,10 @@ set_env() {
 say "Settings"
 set_env GOOGLE_CLIENT_ID "$GOOGLE_CLIENT_ID"
 set_env ADMIN_EMAILS "$ADMIN_EMAILS"
+set_env GITHUB_CLIENT_ID "$GITHUB_CLIENT_ID"
+set_env GITHUB_CLIENT_SECRET "$GITHUB_CLIENT_SECRET"
 echo "Continue with Google: $([[ -n "$(grep -E '^GOOGLE_CLIENT_ID=.' "$ENV" || true)" ]] && echo on || echo off)"
+echo "Continue with GitHub: $([[ -n "$(grep -E '^GITHUB_CLIENT_SECRET=.' "$ENV" || true)" ]] && echo on || echo off)"
 
 say "Rebuilding and restarting"
 "$HERE/setup.sh"

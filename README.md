@@ -37,6 +37,10 @@ what is stored. The container runs as a non-root user and keeps `/data` private 
 
 ## Connect your apps
 
+**Your code, from GitHub:** on **Repositories**, an admin clicks **Connect GitHub**, picks repositories (private
+ones too), and Tracebase clones, indexes and keeps them in sync every 15 minutes, so errors link to the failing
+line and commit. People can **Continue with GitHub** (or Google) to sign in. Setup: [deploy guide](deploy/README.md#continue-with-github-and-connecting-github-repositories).
+
 **Projects** (in the sidebar) connects an app in a minute. Each project gets a **write-only key** (`tbk_…`): it
 can send that project's logs and errors and nothing else, so it is safe in a browser bundle or an environment
 variable. The page shows the snippet for your stack and turns green when the first event arrives.

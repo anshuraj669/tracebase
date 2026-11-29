@@ -197,7 +197,7 @@ def wipe(keep_team: bool = True) -> dict:
     tables = ["chunks_fts", "chunks", "files", "repos", "secrets", "log_events", "error_groups", "log_offsets",
               "alerts", "flag_changes", "flag_rollbacks", "kv"]
     if not keep_team:
-        tables += ["sessions", "users", "audit", "projects"]
+        tables += ["sessions", "github_accounts", "github_repos", "users", "audit", "projects"]
     keep_kv = {k: kv_get(k) for k in ("excluded_repos", "excluded_services", "redaction_version")}
     with indexer.lock():
         with tx() as c:
@@ -206,6 +206,9 @@ def wipe(keep_team: bool = True) -> dict:
             for k, v in keep_kv.items():
                 if v is not None:
                     c.execute("INSERT INTO kv(key,value) VALUES(?,?)", (k, v))
+    if not keep_team:  # clones of connected GitHub repos go with their connections
+        import shutil
+        shutil.rmtree(settings.github_dir, ignore_errors=True)
     vector_index.mark_dirty()
     conn = connect()
     conn.commit()

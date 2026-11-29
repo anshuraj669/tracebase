@@ -124,6 +124,32 @@ Nobody else can sign in until you invite them: **Team** page → *Invite someone
 repos and log services they may see), or `tracebase team add priya --email priya@company.com --repos "freelance/*"`.
 Sessions last 30 days; removing a member ends them at once.
 
+### Continue with GitHub, and connecting GitHub repositories
+
+People can also sign in with GitHub, and an admin can connect repositories straight from GitHub (private ones
+too): Tracebase clones them, indexes them as `github/<owner>/<repo>` and pulls new commits every 15 minutes.
+
+1. github.com → **Settings → Developer settings → OAuth Apps → New OAuth App**:
+   - Homepage URL: `https://<your domain>`
+   - Authorization callback URL: `https://<your domain>/api/auth/github/callback`
+
+   Then copy the **Client ID** and click **Generate a new client secret**. (A GitHub OAuth App has one callback
+   URL: make a second app for `http://localhost:8080` if you also run Tracebase locally.)
+2. In `deploy/.env`:
+   ```bash
+   GITHUB_CLIENT_ID=Ov23li...
+   GITHUB_CLIENT_SECRET=...              # stays on the server: never put it in the page or the repo
+   ```
+   With the deploy workflow, add them as the repository secrets `GH_CLIENT_ID` and `GH_CLIENT_SECRET` instead
+   (GitHub doesn't allow secret names that start with `GITHUB_`).
+3. Restart (as above). The sign-in page shows **Continue with GitHub**, and **Repositories** shows
+   **Connect GitHub** to admins.
+
+Signing in follows the same rule as Google: a GitHub account gets in when one of its **verified** emails was
+invited (or is in `ADMIN_EMAILS`), and sign-in only asks GitHub for the account's name and emails. Connecting
+repositories asks for `repo` access separately; the token is stored in the (encrypted) database and only handed
+to git through a header, never written into the clone. Give members access with patterns like `github/acme/*`.
+
 ## 6. Your real code and logs
 
 ```bash

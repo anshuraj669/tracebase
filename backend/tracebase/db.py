@@ -97,6 +97,28 @@ CREATE TABLE IF NOT EXISTS projects (
     last_event_at TEXT,
     events INTEGER NOT NULL DEFAULT 0
 );
+-- Continue with GitHub / connected GitHub repos: an admin's GitHub token (encrypted with the database when DB_KEY
+-- is set), and the repos cloned into DATA_DIR/github
+CREATE TABLE IF NOT EXISTS github_accounts (
+    user_name TEXT PRIMARY KEY,             -- a member, or "admin" (the admin token)
+    login TEXT NOT NULL,
+    gh_id INTEGER,
+    token TEXT NOT NULL,
+    scope TEXT,
+    connected_at TEXT
+);
+CREATE TABLE IF NOT EXISTS github_repos (
+    full_name TEXT PRIMARY KEY,             -- owner/repo; indexed as github/owner/repo
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    private INTEGER NOT NULL DEFAULT 0,
+    html_url TEXT,
+    added_by TEXT,                          -- whose GitHub access is used to pull it
+    added_at TEXT,
+    status TEXT NOT NULL DEFAULT 'cloning', -- cloning | ready | error
+    last_sync_at TEXT,
+    last_error TEXT,
+    head TEXT
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY,
     at TEXT DEFAULT CURRENT_TIMESTAMP,

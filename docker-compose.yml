@@ -13,6 +13,9 @@ services:
       TRACEBASE_ADMIN_TOKEN: ${ADMIN_TOKEN:-}                    # set to turn on team mode
       TRACEBASE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}          # optional: "Continue with Google" (team mode)
       TRACEBASE_ADMIN_EMAILS: ${ADMIN_EMAILS:-}                  # Google accounts that sign in as admins
+      TRACEBASE_GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}          # optional: "Continue with GitHub" + connect repos
+      TRACEBASE_GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      TRACEBASE_PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080} # where people open it (GitHub's callback URL)
       TRACEBASE_ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}                # optional: your own ntfy/Slack webhook
       TRACEBASE_DB_KEY: ${DB_KEY:-}                              # optional: encrypt the database (keep the key safe)
     extra_hosts: ["host.docker.internal:host-gateway"]

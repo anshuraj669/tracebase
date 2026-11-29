@@ -44,6 +44,9 @@ def start() -> None:
                       next_run_time=datetime.now() + timedelta(seconds=4))
     if docker_available():
         scheduler.add_job(_safe(collect_docker), "interval", seconds=max(settings.log_interval * 2, 15), id="logs:docker")
+    from . import github
+    scheduler.add_job(_safe(github.sync_all), "interval", minutes=github.SYNC_MINUTES, id="github:sync",
+                      next_run_time=datetime.now() + timedelta(seconds=20))
     scheduler.add_job(_safe(verify_flag_rollbacks), "interval", seconds=30, id="flags:verify-rollbacks")
     scheduler.add_job(_safe(privacy.prune), "cron", hour=4, minute=30, id="privacy:retention",
                       next_run_time=datetime.now() + timedelta(seconds=30))

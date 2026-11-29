@@ -173,6 +173,7 @@ def remove_user(name: str) -> None:
     with tx() as c:
         if c.execute("DELETE FROM users WHERE name=?", (name,)).rowcount == 0:
             raise KeyError(name)
+        c.execute("DELETE FROM github_accounts WHERE user_name=?", (name,))  # their GitHub access goes with them
 
 
 def list_users() -> list[dict]:
@@ -266,7 +267,8 @@ def audit(user: str | None = None, action: str | None = None, limit: int = 100) 
 
 # ------------------------------------------------------------------ FastAPI dependency
 OPEN = ("/api/health", "/api/flags/webhook",  # the webhook checks its own signature
-        "/api/auth/config", "/api/auth/google")  # sign-in itself
+        "/api/auth/config", "/api/auth/google",  # sign-in itself
+        "/api/auth/github/start", "/api/auth/github/callback", "/api/auth/github/exchange")
 INGEST = "/api/logs/ingest"
 PROJECT_HEADER = "x-tracebase-key"  # same as a Bearer project key (handy for log shippers)
 

@@ -19,8 +19,9 @@ def find_git_dir(repo: str) -> Path | None:
     from ..privacy import is_excluded_repo
     if is_excluded_repo(repo):
         return None
-    p = settings.repos_dir / repo
-    if (p / ".git").exists():
+    from .sources import repo_path
+    p = repo_path(repo)
+    if p is not None and (p / ".git").exists():
         return p
     return None
 

@@ -38,6 +38,16 @@ export const api = {
   authConfig: () => req('GET', '/api/auth/config', undefined, ''),
   googleSignIn: (credential) => req('POST', '/api/auth/google', { credential }, ''),
   signOut: () => req('DELETE', '/api/auth/session').catch(() => {}),
+  githubStart: () => req('GET', '/api/auth/github/start', undefined, ''),
+  githubExchange: (code) => req('POST', '/api/auth/github/exchange', { code }, ''),
+  // Connected GitHub repositories
+  github: () => req('GET', '/api/github'),
+  githubConnect: () => req('POST', '/api/github/connect'),
+  githubDisconnect: () => req('DELETE', '/api/github/account'),
+  githubAvailable: (q) => req('GET', `/api/github/available?${qs({ q })}`),
+  githubAdd: (full_name) => req('POST', '/api/github/repos', { full_name }),
+  githubSync: (full_name) => req('POST', `/api/github/repos/${full_name}/sync`),
+  githubRemove: (full_name) => req('DELETE', `/api/github/repos/${full_name}`),
   // Team (admin)
   members: () => req('GET', '/api/team/users'),
   addMember: (m) => req('POST', '/api/team/users', m),
