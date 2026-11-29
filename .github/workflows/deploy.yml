@@ -1,0 +1,119 @@
+# Deploy Tracebase to the server on every push to main (and by hand: Actions → Deploy → Run workflow).
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   SSH_PRIVATE_KEY   the server's SSH key (contents of ~/.ssh/tracebase_lightsail)
+#   SSH_KNOWN_HOSTS   the server's host key, so the runner can't be pointed at an impostor:
+#                       ssh-keygen -F 13.205.233.190 -f ~/.ssh/known_hosts | grep -v '^#'
+#   SERVER_HOST       13.205.233.190
+#   GOOGLE_CLIENT_ID  "Continue with Google" (optional)
+#   ADMIN_EMAILS      Google accounts that become admins on first sign-in (optional)
+# Optional repository variable: SERVER_USER (default: ubuntu).
+#
+# The server keeps its own deploy/.env (ADMIN_TOKEN, DB_KEY, DOMAIN…): this workflow never replaces it, it only
+# sets the two Google lines. The database is backed up on the server before every deploy (deploy/remote-deploy.sh).
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["cli/**", "**/*.md", "docs/**", ".github/workflows/publish-cli.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false   # never stop a deploy halfway
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Backend tests
+        run: |
+          uv venv -p 3.12 .venv
+          uv pip install -p .venv/bin/python -r requirements.txt pytest
+          .venv/bin/python -m pytest -q
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      HOST: ${{ secrets.SERVER_HOST }}
+      USER_AT: ${{ vars.SERVER_USER || 'ubuntu' }}@${{ secrets.SERVER_HOST }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the secrets are set
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          missing=""
+          [ -n "$HOST" ] || missing="$missing SERVER_HOST"
+          [ -n "$SSH_PRIVATE_KEY" ] || missing="$missing SSH_PRIVATE_KEY"
+          [ -n "$SSH_KNOWN_HOSTS" ] || missing="$missing SSH_KNOWN_HOSTS"
+          if [ -n "$missing" ]; then echo "::error::add these repository secrets:$missing"; exit 1; fi
+
+      - name: SSH key
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'EOF'
+          Host *
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          EOF
+          ssh "$USER_AT" true && echo "connected"
+
+      - name: Copy the code
+        # no --delete: files that only exist on the server (demo data, backups, deploy/.env) are left alone
+        run: |
+          rsync -az --exclude .git --exclude .github --exclude node_modules --exclude .venv --exclude __pycache__ \
+            --exclude frontend/dist --exclude demo/volume1 --exclude deploy/.env --exclude /.env --exclude '*.png' \
+            ./ "$USER_AT:~/tracebase/"
+
+      - name: Back up, configure, rebuild
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          ADMIN_EMAILS: ${{ secrets.ADMIN_EMAILS }}
+        # settings go on stdin, not the command line
+        run: printf '%s\n%s\n' "$GOOGLE_CLIENT_ID" "$ADMIN_EMAILS" | ssh "$USER_AT" 'sudo bash ~/tracebase/deploy/remote-deploy.sh'
+
+      - name: Check the site is up
+        run: |
+          domain=$(ssh "$USER_AT" "sudo grep '^DOMAIN=' ~/tracebase/deploy/.env | cut -d= -f2-")
+          echo "checking https://$domain"
+          for i in $(seq 1 36); do
+            if health=$(curl -fsS -m 10 "https://$domain/api/health"); then
+              echo "$health"
+              code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "https://$domain/api/auth/config")
+              [ "$code" = 200 ] && { echo "new version is live"; exit 0; }
+            fi
+            sleep 5
+          done
+          echo "::error::https://$domain didn't come back with the new version within 3 minutes"
+          ssh "$USER_AT" 'cd ~/tracebase/deploy && sudo docker compose -f docker-compose.prod.yml --env-file .env logs --tail 60 tracebase'
+          exit 1
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
