@@ -23,7 +23,7 @@ export default function ReposPage({ onOpen, stats, onReindex, me, notice }) {
     <div>
       <div className="row-between">
         <div>
-          <p className="muted lead">Connected GitHub repositories, plus the folders, Git clones and .zip archives found in the repos folder. Re-indexed automatically when files change.</p>
+          <p className="muted lead">Your code, indexed for search, Q&A and error explanations. Add repositories from GitHub below; they stay in sync automatically.</p>
         </div>
         <button className="primary btn" onClick={reindex} disabled={busy || stats?.indexer?.running}>{busy || stats?.indexer?.running ? 'Indexing…' : 'Re-index now'}</button>
       </div>
@@ -46,7 +46,7 @@ export default function ReposPage({ onOpen, stats, onReindex, me, notice }) {
             </div>
           </button>
         ))}
-        {!repos.length && <p className="muted">No repositories indexed yet. Connect one from GitHub above, or point TRACEBASE_REPOS_DIR at your code folder.</p>}
+        {!repos.length && <p className="muted">No repositories yet. Paste a GitHub link above to add your first one.</p>}
       </div>
       {sel && (
         <div className="card list">

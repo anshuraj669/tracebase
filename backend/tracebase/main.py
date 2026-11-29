@@ -598,11 +598,18 @@ class GitHubRepoReq(BaseModel):
     full_name: str
 
 
+class GitHubTokenReq(BaseModel):
+    token: str
+
+
+# Connecting repositories needs no setup by developers: public repos by URL, private ones through "Connect GitHub"
+# (the server's one OAuth App) or a read-only token. Only signing in with GitHub needs the OAuth App.
 @app.get("/api/github")
 def github_status() -> dict:
     me = team.current()
-    acct = github.account(me.name) if github.enabled() and me.is_admin else None
-    return {"enabled": github.enabled(), "account": acct, "repos": github.connected() if github.enabled() else []}
+    return {"oauth": github.enabled(), "enabled": True, "admin": me.is_admin,
+            "account": github.account(me.name) if me.is_admin else None, "repos": github.connected(),
+            "token_url": github.TOKEN_URL, "server_admin": me.is_server_admin}
 
 
 @app.post("/api/github/connect")
@@ -612,9 +619,21 @@ def github_connect() -> dict:
     return {"url": github.authorize_url("connect", team.current().name)}
 
 
+@app.post("/api/github/token")
+def github_use_token(body: GitHubTokenReq) -> dict:
+    team.require_admin()
+    try:
+        acct = github.connect_token(team.current().name, body.token)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except github.GitHubError as e:
+        raise HTTPException(400, str(e))
+    team.log("github_connected", None, login=acct["login"], via="token")
+    return acct
+
+
 @app.delete("/api/github/account")
 def github_disconnect() -> dict:
-    _github_on()
     team.require_admin()
     github.forget_account(team.current().name)
     team.log("github_disconnected", None)
@@ -623,7 +642,6 @@ def github_disconnect() -> dict:
 
 @app.get("/api/github/available")
 def github_available(q: str = "") -> list[dict]:
-    _github_on()
     team.require_admin()
     try:
         return github.available(team.current().name, q)
@@ -633,7 +651,6 @@ def github_available(q: str = "") -> list[dict]:
 
 @app.post("/api/github/repos")
 def github_add(body: GitHubRepoReq) -> dict:
-    _github_on()
     team.require_admin()
     try:
         r = github.add(body.full_name, team.current().name)
@@ -649,7 +666,6 @@ def github_add(body: GitHubRepoReq) -> dict:
 
 @app.post("/api/github/repos/{full_name:path}/sync")
 def github_sync(full_name: str) -> dict:
-    _github_on()
     team.require_admin()
     name = github.find(full_name)
     if not name:
@@ -660,7 +676,6 @@ def github_sync(full_name: str) -> dict:
 
 @app.delete("/api/github/repos/{full_name:path}")
 def github_remove(full_name: str) -> dict:
-    _github_on()
     team.require_admin()
     try:
         res = github.remove(full_name)

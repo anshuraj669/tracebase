@@ -50,8 +50,16 @@ class FakeGitHub:
                 return httpx.Response(200, json={"error_description": "The code passed is incorrect or expired."},
                                       request=req)
             return httpx.Response(200, json={"access_token": "gho_secret", "scope": self.scope}, request=req)
-        assert token == "gho_secret" or method == "DELETE"
         path = urlparse(url).path
+        if token is None and method == "GET":  # no account: only public repos can be read
+            if path == "/repos/octo/public-lib":
+                return httpx.Response(200, json={"full_name": "octo/public-lib", "default_branch": "main",
+                                                 "private": False, "html_url": "https://github.com/octo/public-lib"},
+                                      request=req)
+            return httpx.Response(404, json={}, request=req)
+        if token == "github_pat_" + "a" * 30:  # a read-only token the developer made on GitHub
+            token = "gho_secret"
+        assert token == "gho_secret" or method == "DELETE"
         if path == "/user":
             return httpx.Response(200, json={"login": "priya-gh", "id": 7, "name": "Priya"}, request=req)
         if path == "/user/emails":
@@ -235,3 +243,37 @@ def test_a_bad_name_or_missing_grant_is_refused(gh):
     client.delete("/api/github/account", headers=_h(ADMIN))
     assert client.get("/api/github", headers=_h(ADMIN)).json()["account"] is None
     assert any(m == "DELETE" for m, *_ in fake.calls)  # asked GitHub to revoke the token
+
+
+# ------------------------------------------------------------------ no OAuth App needed to connect repos
+def test_public_repos_need_no_account_and_tokens_work_without_an_oauth_app(gh, monkeypatch, tmp_path):
+    client, fake = gh
+    monkeypatch.setattr(settings, "github_client_secret", "")  # the server has no GitHub OAuth App
+    st = client.get("/api/github", headers=_h(ADMIN)).json()
+    assert st["oauth"] is False and st["admin"] is True and "personal-access-tokens/new" in st["token_url"]
+    assert client.post("/api/github/connect", headers=_h(ADMIN)).status_code == 404
+    # a public repo: just its URL
+    work = tmp_path / "pub"
+    work.mkdir()
+    _git("init", "-q", "-b", "main", cwd=work)
+    (work / "lib.py").write_text("def slugify(text):\n    return text.lower()\n")
+    _git("add", ".", cwd=work)
+    _git("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "first", cwd=work)
+    (tmp_path / "gh" / "octo").mkdir(parents=True)
+    _git("clone", "-q", "--bare", str(work), str(tmp_path / "gh" / "octo" / "public-lib.git"))
+    r = client.post("/api/github/repos", json={"full_name": "https://github.com/octo/public-lib"}, headers=_h(ADMIN))
+    assert r.status_code == 200 and r.json()["status"] == "ready", r.text
+    # a private one without an account explains what to do
+    r = client.post("/api/github/repos", json={"full_name": "acme/shop-api"}, headers=_h(ADMIN))
+    assert r.status_code == 400 and "private" in r.json()["detail"] and "connect" in r.json()["detail"]
+    # a token made on GitHub: checked, stored, and then private repos work
+    assert client.post("/api/github/token", json={"token": "hunter2"}, headers=_h(ADMIN)).status_code == 400
+    acct = client.post("/api/github/token", json={"token": "github_pat_" + "a" * 30}, headers=_h(ADMIN)).json()
+    assert acct["login"] == "priya-gh" and acct["scope"] == "token" and "token" not in acct
+    r = client.post("/api/github/repos", json={"full_name": "acme/shop-api"}, headers=_h(ADMIN))
+    assert r.status_code == 200 and r.json()["status"] == "ready"
+    assert [x["full_name"] for x in client.get("/api/github/available", headers=_h(ADMIN)).json()] == ["acme/shop-api"]
+    # forgetting a pasted token doesn't call GitHub's OAuth revoke endpoint (there is no app)
+    n = len(fake.calls)
+    client.delete("/api/github/account", headers=_h(ADMIN))
+    assert len(fake.calls) == n

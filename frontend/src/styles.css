@@ -381,3 +381,10 @@ button.danger-link { color: var(--bad); }
 .get-started { margin-bottom: 16px; }
 .get-started h3 { margin: 0 0 4px; }
 .get-started ol { margin: 10px 0 0; padding-left: 20px; display: grid; gap: 8px; }
+.gh-add { display: flex; gap: 10px; }
+.gh-add input { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text); font: inherit; }
+.gh-hint { margin: -4px 0 0; }
+.gh-private { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.gh-token { display: grid; gap: 10px; padding: 12px 14px; border-radius: 12px; background: var(--panel-2); }
+.gh-token ol { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13.5px; }

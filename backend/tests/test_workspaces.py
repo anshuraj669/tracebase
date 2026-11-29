@@ -240,3 +240,5 @@ def test_github_repos_connected_in_a_workspace_stay_in_it(api, monkeypatch, tmp_
                        headers=_h(tok)).status_code == 404
     assert api.get("/api/github", headers=_h(ben)).json()["repos"] == []
     assert api.delete("/api/github/repos/acme/shop-api", headers=_h(ben)).status_code == 404
+    assert api.delete("/api/github/repos/acme/shop-api", headers=_h(ana)).status_code == 200
+    assert not (tmp_path / "clones" / "@ana").exists()  # no empty folders left behind

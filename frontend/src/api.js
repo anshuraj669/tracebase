@@ -64,6 +64,7 @@ export const api = {
   github: () => req('GET', '/api/github'),
   githubConnect: () => req('POST', '/api/github/connect'),
   githubDisconnect: () => req('DELETE', '/api/github/account'),
+  githubToken: (token) => req('POST', '/api/github/token', { token }),
   githubAvailable: (q) => req('GET', `/api/github/available?${qs({ q })}`),
   githubAdd: (full_name) => req('POST', '/api/github/repos', { full_name }),
   githubSync: (full_name) => req('POST', `/api/github/repos/${full_name}/sync`),

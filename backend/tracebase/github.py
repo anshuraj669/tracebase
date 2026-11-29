@@ -43,6 +43,10 @@ REPO_SCOPE = "read:user user:email repo"
 STATE_TTL = 600     # seconds to finish signing in on github.com
 CODE_TTL = 120      # seconds for the page to redeem its one-time code
 SYNC_MINUTES = 15
+# a fine-grained token, pre-filled: read-only access to code (Contents) and metadata, nothing else
+TOKEN_URL = ("https://github.com/settings/personal-access-tokens/new?name=Tracebase&description="
+             "Read-only+access+for+Tracebase+to+index+code&contents=read&metadata=read")
+TOKEN = re.compile(r"^(github_pat_[A-Za-z0-9_]{20,255}|gh[pousr]_[A-Za-z0-9]{20,255})$")
 
 
 class GitHubError(Exception):
@@ -123,10 +127,12 @@ def exchange_code(code: str) -> dict:
     return {"access_token": data["access_token"], "scope": data.get("scope", "")}
 
 
-def api(path: str, token: str, params: dict | None = None):
+def api(path: str, token: str | None, params: dict | None = None):
     r = _http("GET", API + path, token, params=params)
     if r.status_code == 401:
-        raise GitHubError("GitHub no longer accepts Tracebase's access: connect GitHub again")
+        raise GitHubError("GitHub no longer accepts this access: connect GitHub again")
+    if r.status_code == 403 and r.headers.get("x-ratelimit-remaining") == "0":
+        raise GitHubError("GitHub's limit for requests without an account was reached: connect GitHub and try again")
     if r.status_code in (403, 404):
         raise GitHubError("not found on GitHub, or this GitHub account can't see it")
     if r.status_code >= 400:
@@ -166,19 +172,34 @@ def account(user: str) -> dict | None:
     return row("SELECT login, scope, connected_at FROM github_accounts WHERE user_name=?", (user,))
 
 
-def _token(user: str) -> str:
+def token_for(user: str) -> str | None:
     a = row("SELECT token FROM github_accounts WHERE user_name=?", (user,))
-    if not a:
+    return a["token"] if a else None
+
+
+def _token(user: str) -> str:
+    t = token_for(user)
+    if not t:
         raise GitHubError("connect your GitHub account first")
-    return a["token"]
+    return t
+
+
+def connect_token(user: str, token: str) -> dict:
+    """Use a token the developer made on GitHub (no OAuth App needed): checked against GitHub, then stored."""
+    token = (token or "").strip()
+    if not TOKEN.match(token):
+        raise ValueError("that doesn't look like a GitHub token (they start with github_pat_ or ghp_)")
+    u = api("/user", token)
+    save_account(user, {"login": u["login"], "id": u["id"]}, token, "token")
+    return account(user)
 
 
 def forget_account(user: str) -> None:
-    """Forget the token here, and ask GitHub to revoke it (best effort)."""
-    a = row("SELECT token FROM github_accounts WHERE user_name=?", (user,))
+    """Forget the token here, and ask GitHub to revoke it (best effort, for Connect GitHub's own tokens)."""
+    a = row("SELECT token, scope FROM github_accounts WHERE user_name=?", (user,))
     with tx() as c:
         c.execute("DELETE FROM github_accounts WHERE user_name=?", (user,))
-    if a:
+    if a and a["scope"] != "token" and enabled():
         try:
             _http("DELETE", f"{API}/applications/{settings.github_client_id}/token",
                   auth=(settings.github_client_id, settings.github_client_secret),
@@ -239,7 +260,14 @@ def add(full_name: str, user: str) -> dict:
         full_name = full_name[len(WEB) + 1:].removesuffix(".git")
     if not FULL_NAME.match(full_name):
         raise ValueError("use the owner/repo form, e.g. acme/shop-api")
-    info = api(f"/repos/{full_name}", _token(user))
+    token = token_for(user)  # public repos need none
+    try:
+        info = api(f"/repos/{full_name}", token)
+    except GitHubError as e:
+        if token or "limit" in str(e):
+            raise
+        raise GitHubError(f"{full_name} wasn't found. If it's a private repository, connect your GitHub account "
+                          "first (or check the name).") from e
     full_name, ws = info["full_name"], _ws()
     if _find(full_name):
         raise FileExistsError(f"{full_name} is already connected")
@@ -258,18 +286,20 @@ def add(full_name: str, user: str) -> dict:
     return next((r for r in connected() if r["name"] == name), {"name": name, "full_name": full_name})
 
 
-def _git_env(token: str) -> dict:
+def _git_env(token: str | None) -> dict:
     """git authenticates with this header; nothing about the token is stored in the clone."""
+    if not token:
+        return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"http.{GIT_BASE}/.extraheader", "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
 
 
-def _git(args: list[str], token: str, cwd: Path | None = None, timeout: int = 900) -> str:
+def _git(args: list[str], token: str | None, cwd: Path | None = None, timeout: int = 900) -> str:
     r = subprocess.run(["git", *args], cwd=cwd, env=_git_env(token), capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         msg = (r.stderr.strip().splitlines() or [f"git {args[0]} failed"])[-1]
-        raise GitHubError(msg.replace(token, "***")[:300])
+        raise GitHubError((msg.replace(token, "***") if token else msg)[:300])
     return r.stdout
 
 
@@ -291,7 +321,7 @@ def sync(name: str) -> dict:
         _syncing.add(name)
     dest = repo_dir(name)
     try:
-        token = _token(r["added_by"])
+        token = token_for(r["added_by"])  # None: a public repo, cloned without an account
         branch = r["default_branch"]
         if (dest / ".git").exists():
             _git(["fetch", "--prune", "origin", branch], token, dest)
@@ -354,10 +384,12 @@ def remove(full_name: str) -> dict:
         c.execute("DELETE FROM github_repos WHERE name=?", (name,))
     dest = repo_dir(name)
     shutil.rmtree(dest, ignore_errors=True)
-    try:
-        dest.parent.rmdir()  # the owner folder, once empty
-    except OSError:
-        pass
+    for d in (dest.parent, dest.parent.parent):  # the owner folder, then the workspace's, once empty
+        if d != settings.github_dir:
+            try:
+                d.rmdir()
+            except OSError:
+                break
     with indexer.lock():
         with tx() as c:
             n = _delete_repo_rows(c, name)
